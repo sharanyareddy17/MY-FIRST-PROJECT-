@@ -318,6 +318,99 @@ def _identify_missing_fields(doc_type, extracted_fields, extracted_text):
     return missing
 
 
+def _safe_float(val):
+    try:
+        return float(str(val).replace(",", "").strip())
+    except (ValueError, TypeError):
+        return None
+
+
+def compare_document_with_profile(doc_record, student_profile=None):
+    """Compare a single uploaded document's extracted info against the saved student profile.
+
+    Returns a dictionary containing:
+      - recognition_status: 'Recognized' or 'Could Not Read'
+      - mismatches: list of mismatch descriptions
+      - missing_info: list of missing/unextracted expected fields
+      - needs_review: bool (True unless officially Verified by admin)
+      - next_action: actionable guidance string
+    """
+    doc = doc_record or {}
+    profile = student_profile or {}
+    doc_name = normalize_document_name(doc.get("name") or doc.get("document_type"))
+    detected_type = normalize_document_name(doc.get("detected_type") or doc_name)
+    extracted = doc.get("extracted_data") or {}
+    extracted_text = (doc.get("extracted_text") or "").strip()
+    v_status = str(doc.get("verification_status") or "").strip()
+    v_lower = v_status.lower()
+
+    recognition_status = "Recognized" if len(extracted_text) >= 20 or bool(extracted) else "Could Not Read"
+
+    mismatches = []
+    if doc_name != "Other" and detected_type != "Other" and detected_type != doc_name:
+        mismatches.append(
+            f"Document type mismatch: Uploaded under '{doc_name}', but detected as '{detected_type}'."
+        )
+
+    if "detected_income" in extracted:
+        doc_inc = _safe_float(extracted.get("detected_income"))
+        prof_inc = _safe_float(profile.get("family_income") or profile.get("annual_income"))
+        if doc_inc is not None and prof_inc is not None and abs(doc_inc - prof_inc) > 1000:
+            mismatches.append(
+                f"Income mismatch: Saved profile shows ₹{int(prof_inc):,}, while document shows ₹{int(doc_inc):,}."
+            )
+
+    if "detected_category" in extracted:
+        doc_cat = str(extracted.get("detected_category") or "").strip()
+        prof_cat = str(profile.get("category") or "").strip()
+        if prof_cat and prof_cat.lower() != "select" and doc_cat.lower() != prof_cat.lower():
+            mismatches.append(
+                f"Category mismatch: Saved profile shows '{prof_cat}', while document shows '{doc_cat}'."
+            )
+
+    if "detected_percentage" in extracted:
+        doc_pct = _safe_float(extracted.get("detected_percentage"))
+        prof_pct = _safe_float(profile.get("percentage"))
+        if doc_pct is not None and prof_pct is not None and abs(doc_pct - prof_pct) > 1.0:
+            mismatches.append(
+                f"Percentage mismatch: Saved profile shows {prof_pct}%, while document shows {doc_pct}%."
+            )
+
+    if "detected_cgpa" in extracted:
+        doc_cgpa = _safe_float(extracted.get("detected_cgpa"))
+        prof_cgpa = _safe_float(profile.get("cgpa"))
+        if doc_cgpa is not None and prof_cgpa is not None and abs(doc_cgpa - prof_cgpa) > 0.2:
+            mismatches.append(
+                f"CGPA mismatch: Saved profile shows {prof_cgpa}, while document shows {doc_cgpa}."
+            )
+
+    missing_info = list(doc.get("missing_info") or _identify_missing_fields(detected_type, extracted, extracted_text))
+
+    is_officially_verified = v_lower == "verified"
+    needs_review = not is_officially_verified
+
+    if is_officially_verified:
+        next_action = "Officially verified by administrator. Ready for scholarship applications."
+    elif mismatches or "mismatch" in v_lower:
+        next_action = "Resolve the mismatch by updating your profile or re-uploading the correct document."
+    elif "expired" in v_lower or "outdated" in v_lower:
+        next_action = "Upload a valid, current-year certificate."
+    elif recognition_status == "Could Not Read" or "could not read" in v_lower or "unreadable" in v_lower:
+        next_action = "Re-upload a clearer scan/photo or searchable PDF, or await manual administrator review."
+    elif "submitted" in v_lower:
+        next_action = "Document is stored safely. Await official administrator verification."
+    else:
+        next_action = "Document recognized. Await official administrator/portal verification."
+
+    return {
+        "recognition_status": recognition_status,
+        "mismatches": mismatches,
+        "missing_info": missing_info,
+        "needs_review": needs_review,
+        "next_action": next_action,
+    }
+
+
 def combine_profile_with_documents(student_profile, documents):
     """Combine student profile with extracted document fields for confirmation & matching.
 
@@ -331,6 +424,11 @@ def combine_profile_with_documents(student_profile, documents):
         extracted = doc.get("extracted_data") or {}
         doc_name = doc.get("name") or doc.get("document_type") or "Document"
 
+        comparison = compare_document_with_profile(doc, profile)
+        for mismatch in comparison["mismatches"]:
+            if mismatch not in discrepancies:
+                discrepancies.append(mismatch)
+
         if "detected_income" in extracted:
             doc_inc = extracted["detected_income"]
             prof_inc = str(profile.get("family_income") or profile.get("annual_income") or "").replace(",", "").strip()
@@ -343,10 +441,6 @@ def combine_profile_with_documents(student_profile, documents):
             })
             if not prof_inc:
                 profile["family_income"] = doc_inc
-            elif abs(float(doc_inc) - float(prof_inc)) > 1000:
-                discrepancies.append(
-                    f"Income mismatch: Profile shows ₹{prof_inc}, while {doc_name} shows ₹{doc_inc}."
-                )
 
         if "detected_percentage" in extracted:
             doc_pct = extracted["detected_percentage"]
@@ -386,10 +480,6 @@ def combine_profile_with_documents(student_profile, documents):
             })
             if not prof_cat or prof_cat == "Select":
                 profile["category"] = doc_cat
-            elif prof_cat.lower() != doc_cat.lower():
-                discrepancies.append(
-                    f"Category mismatch: Profile shows '{prof_cat}', while {doc_name} shows '{doc_cat}'."
-                )
 
         if "disability_percentage" in extracted:
             dis_pct = extracted["disability_percentage"]
@@ -406,8 +496,15 @@ def combine_profile_with_documents(student_profile, documents):
     return profile, confirmations, discrepancies
 
 
-def analyze_uploaded_document(file_bytes, filename, selected_type="Other", student_id=None, base_dir=None):
-    """Run full document upload storage, extraction, classification, and verification status check."""
+def analyze_uploaded_document(
+    file_bytes,
+    filename,
+    selected_type="Other",
+    student_id=None,
+    base_dir=None,
+    student_profile=None,
+):
+    """Run full document upload storage, extraction, classification, profile check, and honest status check."""
     canonical_selected = normalize_document_name(selected_type)
     file_path, safe_name = save_uploaded_file_securely(
         file_bytes,
@@ -429,42 +526,66 @@ def analyze_uploaded_document(file_bytes, filename, selected_type="Other", stude
         if int(extracted_fields["document_year"]) < 2025:
             is_expired = True
 
-    # Determine honest verification status — NEVER assume valid merely on upload
+    preliminary_doc = {
+        "name": canonical_selected,
+        "detected_type": detected_type,
+        "extracted_text": extracted_text,
+        "extracted_data": extracted_fields,
+        "missing_info": missing_info,
+        "verification_status": "",
+    }
+    profile_check = compare_document_with_profile(preliminary_doc, student_profile=student_profile)
+    profile_mismatches = [
+        m for m in profile_check["mismatches"]
+        if not m.startswith("Document type mismatch:")
+    ]
+
+    # Determine honest verification status — NEVER mark as officially Verified on upload
     notes = [f"Extraction method: {method}."]
 
     if not ocr_available and not extracted_text:
-        verification_status = "Pending Manual Review (OCR Unavailable)"
-        notes.append(
-            "Automated text extraction could not run on this file. "
-            "Document is stored securely and awaits coordinator manual verification."
-        )
+        if "ocr unavailable" in method.lower():
+            verification_status = "Submitted – Awaiting Verification"
+            notes.append(
+                "Automated OCR is unavailable in this environment. "
+                "Document is stored securely and awaits manual administrator verification."
+            )
+        else:
+            verification_status = "Needs Review – Could Not Read"
+            notes.append(
+                "No readable text could be extracted from this file (scanned/image PDF or unclear scan). "
+                "Please upload a clearer document or await manual review."
+            )
     elif len(extracted_text.strip()) < 20:
-        verification_status = "Unreadable / Low Text Quality - Re-upload Recommended"
+        verification_status = "Needs Review – Could Not Read"
         notes.append(
-            "Very little readable text was detected. Please ensure the scan/photo is clear, or wait for manual review."
+            "Very little readable text was detected. Please upload a clearer scan/photo, or wait for manual review."
         )
     elif is_expired:
-        verification_status = "Expired / Outdated Document - Re-upload Recommended"
+        verification_status = "Needs Review – Expired Document"
         notes.append(
             "Detected year on this certificate appears outdated/expired. Please upload a current valid certificate."
         )
     elif detection_source == "content" and canonical_selected != "Other" and detected_type != canonical_selected:
-        verification_status = "Type Mismatch - Review Required"
+        verification_status = "Information Mismatch"
         notes.append(
             f"You selected '{canonical_selected}', but extracted text looks like '{detected_type}'. "
             "Please verify you uploaded the correct file or re-upload."
         )
+    elif profile_mismatches:
+        verification_status = "Information Mismatch"
+        notes.extend(profile_mismatches)
     else:
-        verification_status = "Analyzed - Pending Verification"
+        verification_status = "Recognized – Awaiting Review"
         notes.append(
-            "Text was extracted and matches the expected document category, but official authenticity "
-            "still requires verification by the institution/scholarship portal."
+            "Document type and text were recognized, but official authenticity "
+            "still requires verification by an authorized administrator."
         )
 
     if missing_info and ocr_available and len(extracted_text.strip()) >= 20:
-        notes.append("Unreadable/missing fields: " + "; ".join(missing_info) + ".")
+        notes.append("Missing/unextracted fields: " + "; ".join(missing_info) + ".")
 
-    return {
+    result = {
         "name": canonical_selected,
         "filename": safe_name,
         "file_path": file_path,
@@ -477,3 +598,9 @@ def analyze_uploaded_document(file_bytes, filename, selected_type="Other", stude
         "verification_status": verification_status,
         "verification_notes": " ".join(notes),
     }
+    post_check = compare_document_with_profile(result, student_profile=student_profile)
+    result["recognition_status"] = post_check["recognition_status"]
+    result["mismatches"] = post_check["mismatches"]
+    result["needs_review"] = post_check["needs_review"]
+    result["next_action"] = post_check["next_action"]
+    return result

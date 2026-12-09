@@ -1,5 +1,8 @@
 import json
 import os
+import hashlib
+import hmac
+import secrets
 from datetime import datetime
 import mysql.connector
 from mysql.connector import Error
@@ -13,10 +16,23 @@ import streamlit as st
 
 def get_database():
     try:
+        db_password = os.getenv("DB_PASSWORD", "")
+        try:
+            mysql_secrets = st.secrets.get("mysql", {})
+            db_password = mysql_secrets.get("password", db_password)
+        except Exception:
+            pass
+
+        if not db_password:
+            raise RuntimeError(
+                "Database password is not configured. Set DB_PASSWORD as an environment variable "
+                "or add [mysql] password to Streamlit secrets."
+            )
+
         connection = mysql.connector.connect(
             host=os.getenv("DB_HOST", "localhost"),
             user=os.getenv("DB_USER", "root"),
-            password=os.getenv("DB_PASSWORD", "170308"),
+            password=db_password,
             database=os.getenv("DB_NAME", "scholarship_portal"),
         )
         return connection
@@ -25,6 +41,12 @@ def get_database():
             st.error(f"Database connection failed: {error}")
         except Exception:
             print(f"Database connection failed: {error}")
+        return None
+    except RuntimeError as error:
+        try:
+            st.error(str(error))
+        except Exception:
+            print(error)
         return None
 
 
@@ -37,7 +59,7 @@ def _get_existing_columns(cursor, table_name):
         """,
         (table_name,),
     )
-    return {row[0] for row in cursor.fetchall()}
+    return {row["COLUMN_NAME"] if isinstance(row, dict) else row[0] for row in cursor.fetchall()}
 
 
 # ---------------------------------------
@@ -53,6 +75,10 @@ def ensure_schema_extensions():
     cursor = None
     try:
         cursor = connection.cursor()
+
+        student_cols = _get_existing_columns(cursor, "students")
+        if "disability_status" not in student_cols:
+            cursor.execute("ALTER TABLE students ADD COLUMN disability_status VARCHAR(20) DEFAULT NULL")
 
         scholarship_cols = _get_existing_columns(cursor, "scholarships")
         scholarship_additions = [
@@ -81,13 +107,51 @@ def ensure_schema_extensions():
             ("detected_type", "VARCHAR(100) DEFAULT NULL"),
             ("extracted_text", "MEDIUMTEXT DEFAULT NULL"),
             ("extracted_data", "TEXT DEFAULT NULL"),
-            ("verification_status", "VARCHAR(60) DEFAULT 'Pending Verification'"),
+            ("verification_status", "VARCHAR(100) DEFAULT 'Recognized – Awaiting Review'"),
             ("verification_notes", "TEXT DEFAULT NULL"),
             ("updated_at", "TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP"),
         ]
         for col_name, col_def in document_additions:
             if col_name not in document_cols:
                 cursor.execute(f"ALTER TABLE documents ADD COLUMN {col_name} {col_def}")
+
+        # Ensure verification_status can store full honest status labels safely.
+        cursor.execute(
+            """
+            SELECT CHARACTER_MAXIMUM_LENGTH
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'documents' AND COLUMN_NAME = 'verification_status'
+            """
+        )
+        col_len_row = cursor.fetchone()
+        if col_len_row and col_len_row[0] is not None and int(col_len_row[0]) < 100:
+            cursor.execute(
+                "ALTER TABLE documents MODIFY COLUMN verification_status VARCHAR(100) DEFAULT 'Recognized – Awaiting Review'"
+            )
+
+        # Migrate old generic labels to an explicit recognition/review status.
+        # This never marks documents as officially verified.
+        cursor.execute(
+            """
+            UPDATE documents
+            SET verification_status = CASE
+                WHEN COALESCE(detected_type, '') <> ''
+                     OR COALESCE(extracted_text, '') <> ''
+                     OR COALESCE(extracted_data, '') <> ''
+                THEN 'Recognized – Awaiting Review'
+                ELSE 'Needs Review – Could Not Read'
+            END
+            WHERE LOWER(TRIM(COALESCE(verification_status, ''))) IN
+                ('verification needed', 'pending verification', 'needs verification', 'analyzed - pending verification')
+            """
+        )
+        cursor.execute(
+            """
+            UPDATE documents
+            SET verification_status = 'Submitted – Awaiting Verification'
+            WHERE LOWER(TRIM(COALESCE(verification_status, ''))) = 'pending manual review (ocr unavailable)'
+            """
+        )
 
         cursor.execute(
             """
@@ -146,6 +210,24 @@ def ensure_schema_extensions():
             """
         )
 
+        # Separate student login accounts; existing student/profile tables are preserved.
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS student_accounts (
+                account_id INT NOT NULL AUTO_INCREMENT,
+                student_id INT DEFAULT NULL,
+                email VARCHAR(255) NOT NULL,
+                password_hash VARCHAR(255) NOT NULL,
+                created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (account_id),
+                UNIQUE KEY uq_student_accounts_email (email),
+                UNIQUE KEY uq_student_accounts_student (student_id),
+                CONSTRAINT fk_student_accounts_student FOREIGN KEY (student_id)
+                    REFERENCES students (student_id) ON DELETE SET NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """
+        )
+
         connection.commit()
         return True, "Schema verified and updated."
     except Error as error:
@@ -157,7 +239,245 @@ def ensure_schema_extensions():
 
 
 # ---------------------------------------
-# 3. FETCH ALL SCHOLARSHIPS & STUDENTS
+# 3. STUDENT ACCOUNT AUTHENTICATION
+# ---------------------------------------
+
+_PASSWORD_ITERATIONS = 310_000
+
+def _hash_student_password(password, salt=None):
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, _PASSWORD_ITERATIONS
+    )
+    return f"pbkdf2_sha256${_PASSWORD_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def _verify_student_password(password, stored_hash):
+    try:
+        algorithm, iterations, salt_hex, digest_hex = stored_hash.split("$", 3)
+        if algorithm != "pbkdf2_sha256":
+            return False
+        calculated = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), int(iterations)
+        ).hex()
+        return hmac.compare_digest(calculated, digest_hex)
+    except (ValueError, TypeError):
+        return False
+
+
+def _ensure_transaction(connection):
+    if not getattr(connection, "in_transaction", False):
+        connection.start_transaction()
+
+
+def _find_safe_unlinked_student_id(cursor, email, account_id=None):
+    """Find an existing student profile by email only if it is not linked to a different account."""
+    clean_email = (email or "").strip().lower()
+    if not clean_email:
+        return None
+
+    cursor.execute(
+        "SELECT student_id FROM students WHERE LOWER(TRIM(email)) = %s ORDER BY student_id DESC LIMIT 1",
+        (clean_email,),
+    )
+    row = cursor.fetchone()
+    if not row:
+        return None
+
+    candidate_id = row["student_id"] if isinstance(row, dict) else row[0]
+    cursor.execute(
+        "SELECT account_id FROM student_accounts WHERE student_id = %s LIMIT 1",
+        (candidate_id,),
+    )
+    owner = cursor.fetchone()
+    if owner:
+        owner_account_id = owner["account_id"] if isinstance(owner, dict) else owner[0]
+        if account_id is None or owner_account_id != account_id:
+            return None
+    return candidate_id
+
+
+def create_student_account(email, password):
+    """Create a student login securely with PBKDF2-SHA256 hashed password."""
+    email = (email or "").strip().lower()
+    if not email or len(password or "") < 10:
+        return False, "Enter a valid email and a password of at least 10 characters.", None
+    connection = get_database()
+    if connection is None:
+        return False, "Database unavailable.", None
+    cursor = None
+    try:
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute("SELECT account_id FROM student_accounts WHERE LOWER(TRIM(email)) = %s", (email,))
+        if cursor.fetchone():
+            return False, "An account already exists for this email. Please log in.", None
+        # Keep student_id NULL until authenticated login so registration cannot
+        # expose or modify an existing profile before password authentication.
+        cursor.execute(
+            "INSERT INTO student_accounts (student_id, email, password_hash) VALUES (NULL, %s, %s)",
+            (email, _hash_student_password(password)),
+        )
+        connection.commit()
+        return True, "Student account created. Please log in to continue.", None
+    except Error as error:
+        connection.rollback()
+        return False, f"Unable to create account: {error}", None
+    finally:
+        if cursor is not None:
+            cursor.close()
+        connection.close()
+
+
+def authenticate_student_account(email, password):
+    """Authenticate student credentials and safely link an unlinked matching profile by email."""
+    email = (email or "").strip().lower()
+    connection = get_database()
+    if connection is None:
+        return None
+    cursor = None
+    try:
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            "SELECT account_id, student_id, email, password_hash FROM student_accounts WHERE LOWER(TRIM(email)) = %s LIMIT 1",
+            (email,),
+        )
+        account = cursor.fetchone()
+        if not account or not _verify_student_password(password or "", account["password_hash"]):
+            return None
+
+        resolved_student_id = account["student_id"]
+        if resolved_student_id is not None:
+            cursor.execute("SELECT student_id FROM students WHERE student_id = %s LIMIT 1", (resolved_student_id,))
+            if not cursor.fetchone():
+                resolved_student_id = None
+
+        if resolved_student_id is None:
+            _ensure_transaction(connection)
+            matched_id = _find_safe_unlinked_student_id(cursor, account["email"], account_id=account["account_id"])
+            if matched_id is not None:
+                cursor.execute(
+                    "UPDATE student_accounts SET student_id = %s WHERE account_id = %s AND (student_id IS NULL OR student_id = %s)",
+                    (matched_id, account["account_id"], matched_id),
+                )
+                connection.commit()
+                resolved_student_id = matched_id
+            else:
+                connection.rollback()
+
+        return {
+            "account_id": account["account_id"],
+            "student_id": resolved_student_id,
+            "email": account["email"],
+        }
+    except Error:
+        try:
+            connection.rollback()
+        except Error:
+            pass
+        return None
+    finally:
+        if cursor is not None:
+            cursor.close()
+        connection.close()
+
+
+def link_unlinked_account_by_email(account_id, email):
+    """Safely link an unlinked authenticated account to a matching unlinked student profile."""
+    clean_email = (email or "").strip().lower()
+    if not account_id or not clean_email:
+        return None
+    connection = get_database()
+    if connection is None:
+        return None
+    cursor = None
+    try:
+        _ensure_transaction(connection)
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            "SELECT student_id FROM student_accounts WHERE account_id = %s LIMIT 1 FOR UPDATE",
+            (account_id,),
+        )
+        acc = cursor.fetchone()
+        if not acc:
+            connection.rollback()
+            return None
+        if acc["student_id"] is not None:
+            cursor.execute("SELECT student_id FROM students WHERE student_id = %s LIMIT 1", (acc["student_id"],))
+            if cursor.fetchone():
+                connection.commit()
+                return acc["student_id"]
+
+        matched_id = _find_safe_unlinked_student_id(cursor, clean_email, account_id=account_id)
+        if matched_id is not None:
+            cursor.execute(
+                "UPDATE student_accounts SET student_id = %s WHERE account_id = %s",
+                (matched_id, account_id),
+            )
+            connection.commit()
+            return matched_id
+        connection.rollback()
+        return None
+    except Error:
+        try:
+            connection.rollback()
+        except Error:
+            pass
+        return None
+    finally:
+        if cursor is not None:
+            cursor.close()
+        connection.close()
+
+
+def link_student_account_to_profile(email, student_id):
+    """Link the authenticated email account to its student profile if safe."""
+    if not email or not student_id:
+        return False
+    clean_email = email.strip().lower()
+    connection = get_database()
+    if connection is None:
+        return False
+    cursor = None
+    try:
+        _ensure_transaction(connection)
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            "SELECT account_id FROM student_accounts WHERE LOWER(TRIM(email)) = %s LIMIT 1 FOR UPDATE",
+            (clean_email,),
+        )
+        acc = cursor.fetchone()
+        if not acc:
+            connection.rollback()
+            return False
+
+        cursor.execute(
+            "SELECT account_id FROM student_accounts WHERE student_id = %s AND account_id <> %s LIMIT 1",
+            (student_id, acc["account_id"]),
+        )
+        if cursor.fetchone():
+            connection.rollback()
+            return False
+
+        cursor.execute(
+            "UPDATE student_accounts SET student_id = %s WHERE account_id = %s",
+            (student_id, acc["account_id"]),
+        )
+        connection.commit()
+        return True
+    except Error:
+        try:
+            connection.rollback()
+        except Error:
+            pass
+        return False
+    finally:
+        if cursor is not None:
+            cursor.close()
+        connection.close()
+
+
+# ---------------------------------------
+# 4. FETCH ALL SCHOLARSHIPS & STUDENTS
 # ---------------------------------------
 
 def get_all_scholarships():
@@ -232,32 +552,85 @@ def _to_float_or_none(value):
         return None
 
 
-def save_student_profile_record(data, student_id=None):
-    """Insert or update a student profile in MySQL and return (success, message, student_id)."""
+def save_student_profile_record(data, student_id=None, account_id=None, auth_email=None):
+    """Transactionally insert or update a student profile in MySQL and link the account safely."""
     connection = get_database()
     if connection is None:
         return False, "Database unavailable. Please check your connection.", None
 
     cursor = None
     try:
-        cursor = connection.cursor()
+        _ensure_transaction(connection)
+        cursor = connection.cursor(dictionary=True)
+
         dob_sql = _parse_dob_for_mysql(data.get("dob"))
         cgpa_val = _to_float_or_none(data.get("cgpa"))
         pct_val = _to_float_or_none(data.get("percentage"))
-        income_val = _to_float_or_none(data.get("family_income") or data.get("annual_income")) or 0.0
+        raw_income = data.get("family_income")
+        if raw_income in (None, ""):
+            raw_income = data.get("annual_income")
+        income_val = _to_float_or_none(raw_income)
 
         cols = _get_existing_columns(cursor, "students")
         has_annual = "annual_income" in cols
         has_family = "family_income" in cols
+        has_disability = "disability_status" in cols
 
-        # Reuse existing record if email matches and no student_id provided
-        if student_id is None and data.get("email"):
-            cursor.execute("SELECT student_id FROM students WHERE email = %s LIMIT 1", (data["email"].strip(),))
-            existing = cursor.fetchone()
-            if existing:
-                student_id = existing[0]
+        profile_email = (auth_email or data.get("email") or "").strip().lower()
+
+        # Resolve account ownership safely inside the transaction
+        account_row = None
+        if account_id is not None:
+            cursor.execute(
+                "SELECT account_id, student_id, email FROM student_accounts WHERE account_id = %s LIMIT 1 FOR UPDATE",
+                (account_id,),
+            )
+            account_row = cursor.fetchone()
+        elif profile_email:
+            cursor.execute(
+                "SELECT account_id, student_id, email FROM student_accounts WHERE LOWER(TRIM(email)) = %s LIMIT 1 FOR UPDATE",
+                (profile_email,),
+            )
+            account_row = cursor.fetchone()
+
+        if account_row:
+            if student_id is None and account_row.get("student_id") is not None:
+                student_id = account_row["student_id"]
+            elif student_id is not None and account_row.get("student_id") not in (None, student_id):
+                connection.rollback()
+                return False, "Account linkage mismatch. Cannot overwrite another student's profile.", None
+
+        # Prevent duplicate profiles and unauthorized claims when student_id is None
+        if student_id is None and profile_email:
+            cursor.execute(
+                "SELECT student_id FROM students WHERE LOWER(TRIM(email)) = %s ORDER BY student_id DESC LIMIT 1 FOR UPDATE",
+                (profile_email,),
+            )
+            existing_profile = cursor.fetchone()
+            if existing_profile:
+                candidate_id = existing_profile["student_id"]
+                cursor.execute(
+                    "SELECT account_id FROM student_accounts WHERE student_id = %s LIMIT 1",
+                    (candidate_id,),
+                )
+                owner = cursor.fetchone()
+                if owner and (not account_row or owner["account_id"] != account_row["account_id"]):
+                    connection.rollback()
+                    return False, "A profile for this email is already linked to another account.", None
+                # Safe to link and update the unlinked profile matching this authenticated email
+                student_id = candidate_id
 
         if student_id is not None:
+            # Verify no other account owns this student_id
+            cursor.execute(
+                "SELECT account_id FROM student_accounts WHERE student_id = %s LIMIT 1",
+                (student_id,),
+            )
+            owner = cursor.fetchone()
+            if owner and account_row and owner["account_id"] != account_row["account_id"]:
+                connection.rollback()
+                return False, "Cannot modify another student's profile.", None
+
             set_clauses = [
                 "full_name = %s",
                 "dob = %s",
@@ -279,24 +652,24 @@ def save_student_profile_record(data, student_id=None):
                 "mother_occupation = %s",
             ]
             values = [
-                data["full_name"],
+                data.get("full_name", ""),
                 dob_sql,
-                data["email"],
-                data["mobile"],
-                data["gender"],
-                data["state"],
-                data["city"],
-                data["college"],
-                data["university"],
-                data["course"],
-                data["branch"],
-                data["study_year"],
-                data["semester"],
+                profile_email or data.get("email", ""),
+                data.get("mobile", ""),
+                data.get("gender", ""),
+                data.get("state", ""),
+                data.get("city", ""),
+                data.get("college", ""),
+                data.get("university", ""),
+                data.get("course", ""),
+                data.get("branch", ""),
+                data.get("study_year", ""),
+                data.get("semester", ""),
                 cgpa_val,
                 pct_val,
-                data["category"],
-                data["father_occupation"],
-                data["mother_occupation"],
+                data.get("category", ""),
+                data.get("father_occupation", ""),
+                data.get("mother_occupation", ""),
             ]
             if has_annual:
                 set_clauses.append("annual_income = %s")
@@ -304,9 +677,19 @@ def save_student_profile_record(data, student_id=None):
             if has_family:
                 set_clauses.append("family_income = %s")
                 values.append(income_val)
+            if has_disability and "disability_status" in data:
+                set_clauses.append("disability_status = %s")
+                values.append(data.get("disability_status"))
 
             values.append(student_id)
             cursor.execute(f"UPDATE students SET {', '.join(set_clauses)} WHERE student_id = %s", tuple(values))
+
+            if account_row and account_row.get("student_id") != student_id:
+                cursor.execute(
+                    "UPDATE student_accounts SET student_id = %s WHERE account_id = %s",
+                    (student_id, account_row["account_id"]),
+                )
+
             connection.commit()
             return True, "Student profile successfully updated in MySQL!", student_id
 
@@ -317,24 +700,24 @@ def save_student_profile_record(data, student_id=None):
             "father_occupation", "mother_occupation",
         ]
         values = [
-            data["full_name"],
+            data.get("full_name", ""),
             dob_sql,
-            data["email"],
-            data["mobile"],
-            data["gender"],
-            data["state"],
-            data["city"],
-            data["college"],
-            data["university"],
-            data["course"],
-            data["branch"],
-            data["study_year"],
-            data["semester"],
+            profile_email or data.get("email", ""),
+            data.get("mobile", ""),
+            data.get("gender", ""),
+            data.get("state", ""),
+            data.get("city", ""),
+            data.get("college", ""),
+            data.get("university", ""),
+            data.get("course", ""),
+            data.get("branch", ""),
+            data.get("study_year", ""),
+            data.get("semester", ""),
             cgpa_val,
             pct_val,
-            data["category"],
-            data["father_occupation"],
-            data["mother_occupation"],
+            data.get("category", ""),
+            data.get("father_occupation", ""),
+            data.get("mother_occupation", ""),
         ]
         if has_annual:
             insert_cols.append("annual_income")
@@ -342,15 +725,30 @@ def save_student_profile_record(data, student_id=None):
         if has_family:
             insert_cols.append("family_income")
             values.append(income_val)
+        if has_disability and "disability_status" in data:
+            insert_cols.append("disability_status")
+            values.append(data.get("disability_status"))
 
         placeholders = ", ".join(["%s"] * len(insert_cols))
         cursor.execute(
             f"INSERT INTO students ({', '.join(insert_cols)}) VALUES ({placeholders})",
             tuple(values),
         )
+        saved_id = cursor.lastrowid
+
+        if account_row:
+            cursor.execute(
+                "UPDATE student_accounts SET student_id = %s WHERE account_id = %s",
+                (saved_id, account_row["account_id"]),
+            )
+
         connection.commit()
-        return True, "Student profile successfully saved to MySQL!", cursor.lastrowid
+        return True, "Student profile successfully saved to MySQL!", saved_id
     except Error as error:
+        try:
+            connection.rollback()
+        except Error:
+            pass
         return False, f"Database error: {error}", None
     finally:
         if cursor is not None:
@@ -362,10 +760,23 @@ def _normalize_student_row(row):
     if not row:
         return {}
     profile = dict(row)
-    if profile.get("dob") is not None:
-        profile["dob"] = str(profile["dob"])
+    text_fields = (
+        "full_name", "email", "mobile", "gender", "state", "city",
+        "college", "university", "course", "branch", "study_year",
+        "semester", "category", "father_occupation", "mother_occupation",
+        "disability_status",
+    )
+    for field in text_fields:
+        if profile.get(field) is None:
+            profile[field] = ""
+        else:
+            profile[field] = str(profile[field]).strip()
+
+    profile["dob"] = str(profile["dob"]) if profile.get("dob") is not None else ""
     income = profile.get("family_income")
     if income in (None, 0, 0.0) and profile.get("annual_income") is not None:
+        income = profile.get("annual_income")
+    elif income is None:
         income = profile.get("annual_income")
     profile["family_income"] = str(int(float(income))) if income is not None else ""
     profile["cgpa"] = str(profile["cgpa"]) if profile.get("cgpa") is not None else ""
@@ -380,7 +791,10 @@ def get_student_by_email(email):
     cursor = None
     try:
         cursor = connection.cursor(dictionary=True)
-        cursor.execute("SELECT * FROM students WHERE email = %s LIMIT 1", (email.strip(),))
+        cursor.execute(
+            "SELECT * FROM students WHERE LOWER(TRIM(email)) = LOWER(TRIM(%s)) ORDER BY student_id DESC LIMIT 1",
+            (email.strip(),),
+        )
         return _normalize_student_row(cursor.fetchone())
     except Error:
         return {}
@@ -449,11 +863,11 @@ def upsert_student_document(student_id, doc_info):
                 (
                     doc_info.get("filename"),
                     doc_info.get("file_path"),
-                    "Replaced",
+                    doc_info.get("upload_status") or "Replaced",
                     doc_info.get("detected_type"),
                     doc_info.get("extracted_text"),
                     extracted_json,
-                    doc_info.get("verification_status"),
+                    doc_info.get("verification_status") or "Recognized – Awaiting Review",
                     doc_info.get("verification_notes"),
                     existing["document_id"],
                 ),
@@ -478,7 +892,7 @@ def upsert_student_document(student_id, doc_info):
                 doc_info.get("detected_type"),
                 doc_info.get("extracted_text"),
                 extracted_json,
-                doc_info.get("verification_status"),
+                doc_info.get("verification_status") or "Recognized - Awaiting Review",
                 doc_info.get("verification_notes"),
             ),
         )
@@ -524,7 +938,7 @@ def get_student_documents(student_id):
                 "detected_type": row.get("detected_type") or row.get("document_type"),
                 "extracted_text": row.get("extracted_text") or "",
                 "extracted_data": parsed_data,
-                "verification_status": row.get("verification_status") or "Pending Verification",
+                "verification_status": row.get("verification_status") or "Recognized – Awaiting Review",
                 "verification_notes": row.get("verification_notes") or "",
                 "uploaded_at": str(row.get("uploaded_at") or ""),
             })
@@ -960,7 +1374,7 @@ def get_all_student_documents_admin(student_id=None):
             cursor.execute(
                 """
                 SELECT d.document_id, d.student_id, s.full_name, d.document_type, d.detected_type,
-                       d.file_name, d.upload_status, d.verification_status, d.uploaded_at
+                       d.file_name, d.upload_status, d.verification_status, d.verification_notes, d.uploaded_at
                 FROM documents d
                 JOIN students s ON d.student_id = s.student_id
                 WHERE d.student_id = %s
@@ -972,7 +1386,7 @@ def get_all_student_documents_admin(student_id=None):
             cursor.execute(
                 """
                 SELECT d.document_id, d.student_id, s.full_name, d.document_type, d.detected_type,
-                       d.file_name, d.upload_status, d.verification_status, d.uploaded_at
+                       d.file_name, d.upload_status, d.verification_status, d.verification_notes, d.uploaded_at
                 FROM documents d
                 JOIN students s ON d.student_id = s.student_id
                 ORDER BY d.uploaded_at DESC
@@ -981,6 +1395,96 @@ def get_all_student_documents_admin(student_id=None):
         return pd.DataFrame(cursor.fetchall())
     except Error:
         return pd.DataFrame()
+    finally:
+        if cursor is not None:
+            cursor.close()
+        connection.close()
+
+
+def update_document_verification_admin(document_id, verification_status, verification_notes=""):
+    """Allow authorized admin to update official document verification status in MySQL."""
+    if not document_id or not (verification_status or "").strip():
+        return False, "Select a valid document and verification status."
+    connection = get_database()
+    if connection is None:
+        return False, "Database unavailable."
+    cursor = None
+    try:
+        cursor = connection.cursor()
+        cursor.execute(
+            """
+            UPDATE documents
+            SET verification_status = %s,
+                verification_notes = %s
+            WHERE document_id = %s
+            """,
+            (verification_status.strip(), (verification_notes or "").strip(), int(document_id)),
+        )
+        connection.commit()
+        if cursor.rowcount == 0:
+            cursor.execute("SELECT document_id FROM documents WHERE document_id = %s LIMIT 1", (int(document_id),))
+            if not cursor.fetchone():
+                return False, "Document record not found."
+        return True, f"Document #{document_id} status updated to '{verification_status.strip()}'."
+    except Error as error:
+        connection.rollback()
+        return False, f"Database error updating document status: {error}"
+    finally:
+        if cursor is not None:
+            cursor.close()
+        connection.close()
+
+
+def get_unlinked_student_accounts_admin():
+    """List student_accounts that do not currently have a linked student_id."""
+    connection = get_database()
+    if connection is None:
+        return []
+    cursor = None
+    try:
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            "SELECT account_id, email, created_at FROM student_accounts WHERE student_id IS NULL ORDER BY account_id ASC"
+        )
+        return cursor.fetchall()
+    except Error:
+        return []
+    finally:
+        if cursor is not None:
+            cursor.close()
+        connection.close()
+
+
+def admin_link_student_account(account_id, student_id):
+    """Allow an administrator to safely link an unlinked account to an unlinked student profile."""
+    if not account_id or not student_id:
+        return False, "Select both an account and a student profile."
+    connection = get_database()
+    if connection is None:
+        return False, "Database unavailable."
+    cursor = None
+    try:
+        _ensure_transaction(connection)
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            "SELECT account_id FROM student_accounts WHERE student_id = %s AND account_id <> %s LIMIT 1",
+            (int(student_id), int(account_id)),
+        )
+        if cursor.fetchone():
+            connection.rollback()
+            return False, "That student profile is already linked to another login account."
+        cursor.execute(
+            "UPDATE student_accounts SET student_id = %s WHERE account_id = %s",
+            (int(student_id), int(account_id)),
+        )
+        connection.commit()
+        return True, "Account linked to student profile successfully."
+    except Error as error:
+        try:
+            connection.rollback()
+        except Error:
+            pass
+        return False, f"Failed to link account: {error}"
     finally:
         if cursor is not None:
             cursor.close()

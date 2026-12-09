@@ -85,7 +85,7 @@ def _extract_required_doc_list(scholarship, scholarship_docs_map=None):
 
 
 def compute_document_gap(required_docs, uploaded_documents):
-    """Compare required documents against uploaded student documents across 4 clear statuses."""
+    """Compare required documents against uploaded student documents across clear statuses."""
     uploaded_by_type = {}
     for doc in uploaded_documents or []:
         canonical = normalize_document_name(doc.get("name") or doc.get("document_type"))
@@ -95,12 +95,13 @@ def compute_document_gap(required_docs, uploaded_documents):
     missing = []
     requires_verification = []
     unreadable_or_expired = []
+    officially_verified = []
 
     for req in required_docs:
         canonical_req = normalize_document_name(req)
         matched = uploaded_by_type.get(canonical_req.lower())
         if matched:
-            v_status = str(matched.get("verification_status") or "Pending Verification")
+            v_status = str(matched.get("verification_status") or "Recognized – Awaiting Review")
             v_lower = v_status.lower()
             entry = {
                 "document": canonical_req,
@@ -108,9 +109,11 @@ def compute_document_gap(required_docs, uploaded_documents):
                 "verification_status": v_status,
             }
             available.append(entry)
-            if any(k in v_lower for k in ("unreadable", "ocr unavailable", "low text", "expired", "outdated")):
+            if v_lower == "verified":
+                officially_verified.append(entry)
+            elif any(k in v_lower for k in ("could not read", "unreadable", "ocr unavailable", "low text", "expired", "outdated")):
                 unreadable_or_expired.append(entry)
-            elif any(k in v_lower for k in ("pending", "mismatch", "review")):
+            else:
                 requires_verification.append(entry)
         else:
             missing.append({"document": canonical_req})
@@ -124,6 +127,7 @@ def compute_document_gap(required_docs, uploaded_documents):
         "missing_documents": missing,
         "requires_verification_documents": requires_verification,
         "unreadable_or_expired_documents": unreadable_or_expired,
+        "officially_verified_documents": officially_verified,
         "readiness_percent": readiness,
     }
 
@@ -134,7 +138,11 @@ def evaluate_single_scholarship(student, scholarship_row, uploaded_documents=Non
     Never marks a student 'Eligible' when mandatory information is missing.
     """
     sch = _normalize_scholarship_row(scholarship_row)
-    combined_student, _, _ = combine_profile_with_documents(student or {}, uploaded_documents or [])
+    base_student = dict(student or {})
+    combined_student, doc_confirmations, doc_discrepancies = combine_profile_with_documents(
+        base_student,
+        uploaded_documents or [],
+    )
 
     # Keep a single-value course/state/category copy for baseline eligibility.check_eligibility()
     baseline_sch = dict(sch)
@@ -146,13 +154,23 @@ def evaluate_single_scholarship(student, scholarship_row, uploaded_documents=Non
         baseline_sch["eligible_course"] = "All"
 
     base_result = check_eligibility(combined_student, baseline_sch)
-    fail_reasons = list(base_result["reasons"])
+    fail_reasons = [
+        r for r in base_result["reasons"]
+        if r not in {
+            "Minimum CGPA requirement cannot be verified (CGPA missing)",
+            "Family income information is missing",
+        }
+    ]
     satisfied_conditions = []
     verification_notes = []
+    missing_info = []
 
     student_cgpa = _to_float(combined_student.get("cgpa"))
     student_pct = _to_float(combined_student.get("percentage"))
-    student_income = _to_float(combined_student.get("family_income") or combined_student.get("annual_income"))
+    raw_income = combined_student.get("family_income")
+    if raw_income in (None, ""):
+        raw_income = combined_student.get("annual_income")
+    student_income = _to_float(raw_income)
     student_state = str(combined_student.get("state") or "").strip()
     student_cat = str(combined_student.get("category") or "").strip()
     student_course = str(combined_student.get("course") or "").strip()
@@ -165,14 +183,21 @@ def evaluate_single_scholarship(student, scholarship_row, uploaded_documents=Non
     # 1. CGPA check
     if min_cgpa and min_cgpa > 0:
         if student_cgpa is None:
-            fail_reasons = [r for r in fail_reasons if r != "Minimum CGPA requirement not met"]
+            missing_info.append(f"Current CGPA (minimum {min_cgpa} required)")
             verification_notes.append(f"Mandatory CGPA (>= {min_cgpa}) is missing from profile/documents.")
-        elif student_cgpa >= min_cgpa:
+        elif student_cgpa < min_cgpa:
+            fail_reasons = [
+                f"Minimum CGPA ({min_cgpa}) not met (yours: {student_cgpa})."
+                if r == "Minimum CGPA requirement not met" else r
+                for r in fail_reasons
+            ]
+        else:
             satisfied_conditions.append(f"CGPA {student_cgpa} meets minimum {min_cgpa}")
 
     # 2. Percentage check
     if min_pct and min_pct > 0:
         if student_pct is None:
+            missing_info.append(f"Previous Academic Percentage (minimum {min_pct}% required)")
             verification_notes.append(f"Mandatory academic percentage (>= {min_pct}%) is missing from profile/documents.")
         elif student_pct < min_pct:
             fail_reasons.append(f"Minimum percentage ({min_pct}%) not met (yours: {student_pct}%).")
@@ -182,12 +207,11 @@ def evaluate_single_scholarship(student, scholarship_row, uploaded_documents=Non
     # 3. Family income check
     if max_income and max_income > 0:
         if student_income is None:
-            fail_reasons = [r for r in fail_reasons if r != "Family income exceeds the limit"]
+            missing_info.append(f"Annual Family Income (limit ₹{int(max_income):,})")
             verification_notes.append(f"Mandatory annual family income (limit ₹{int(max_income):,}) is missing.")
         elif student_income <= max_income:
             satisfied_conditions.append(f"Annual family income ₹{int(student_income):,} is within limit ₹{int(max_income):,}")
         else:
-            # Make baseline message clearer
             fail_reasons = [
                 f"Annual family income ₹{int(student_income):,} exceeds limit ₹{int(max_income):,}"
                 if r == "Family income exceeds the limit" else r
@@ -200,14 +224,17 @@ def evaluate_single_scholarship(student, scholarship_row, uploaded_documents=Non
         allowed_states = _split_multi_values(state_req)
         if not _has_value(student_state):
             fail_reasons = [r for r in fail_reasons if r != "State requirement not met"]
+            missing_info.append(f"State / Domicile ({state_req})")
             verification_notes.append(f"Mandatory state/domicile ({state_req}) is missing from profile.")
         elif student_state.lower() in allowed_states:
             satisfied_conditions.append(f"State matches requirement ({student_state})")
         else:
-            if "State requirement not met" not in fail_reasons:
-                fail_reasons.append(f"State requirement ({state_req}) not met (yours: {student_state}).")
+            fail_reasons = [r for r in fail_reasons if r != "State requirement not met"]
+            fail_reasons.append(f"State requirement ({state_req}) not met (yours: {student_state}).")
     elif _has_value(student_state):
         satisfied_conditions.append("Open to all states/domiciles across India")
+    else:
+        missing_info.append("State / Domicile in student profile")
 
     # 5. Category check (handles single & comma-separated categories)
     cat_req = sch.get("category")
@@ -215,12 +242,15 @@ def evaluate_single_scholarship(student, scholarship_row, uploaded_documents=Non
         allowed_cats = _split_multi_values(cat_req)
         if not _has_value(student_cat):
             fail_reasons = [r for r in fail_reasons if r != "Category requirement not met"]
+            missing_info.append(f"Category ({cat_req})")
             verification_notes.append(f"Mandatory category ({cat_req}) is missing from profile.")
         elif student_cat.lower() in allowed_cats:
             satisfied_conditions.append(f"Category matches requirement ({student_cat})")
         else:
-            if "Category requirement not met" not in fail_reasons:
-                fail_reasons.append(f"Category requirement ({cat_req}) not met (yours: {student_cat}).")
+            fail_reasons = [r for r in fail_reasons if r != "Category requirement not met"]
+            fail_reasons.append(f"Category requirement ({cat_req}) not met (yours: {student_cat}).")
+    elif not _has_value(student_cat):
+        missing_info.append("Category in student profile")
 
     # 6. Course & Education level check
     course_req = sch.get("eligible_course") or sch.get("course_level")
@@ -228,21 +258,27 @@ def evaluate_single_scholarship(student, scholarship_row, uploaded_documents=Non
         allowed_courses = _split_multi_values(course_req)
         if not _has_value(student_course):
             fail_reasons = [r for r in fail_reasons if r != "Course requirement not met"]
+            missing_info.append(f"Course ({course_req})")
             verification_notes.append(f"Mandatory course ({course_req}) is missing from profile.")
         elif student_course.lower() in allowed_courses:
             satisfied_conditions.append(f"Course matches requirement ({student_course})")
         else:
-            if "Course requirement not met" not in fail_reasons:
-                fail_reasons.append(f"Course requirement ({course_req}) not met (yours: {student_course}).")
+            fail_reasons = [r for r in fail_reasons if r != "Course requirement not met"]
+            fail_reasons.append(f"Course requirement ({course_req}) not met (yours: {student_course}).")
+    elif not _has_value(student_course):
+        missing_info.append("Course in student profile")
 
     edu_req = sch.get("education_level")
     if _has_value(edu_req) and str(edu_req).strip().lower() != "all":
         allowed_edu = _split_multi_values(edu_req)
         if not student_edu_level:
+            missing_info.append(f"Education level ({edu_req})")
             verification_notes.append(f"Education level ({edu_req}) cannot be confirmed without course.")
         elif student_edu_level.lower() in allowed_edu:
             satisfied_conditions.append(f"Education level ({student_edu_level}) matches ({edu_req})")
-        elif student_edu_level != "Other":
+        elif student_edu_level == "Other":
+            verification_notes.append(f"Confirm whether your course qualifies as {edu_req}.")
+        else:
             fail_reasons.append(f"Education level requirement ({edu_req}) not met (inferred: {student_edu_level}).")
 
     # 7. Branch, Study Year, Semester
@@ -251,6 +287,7 @@ def evaluate_single_scholarship(student, scholarship_row, uploaded_documents=Non
         student_branch = str(combined_student.get("branch") or "").strip().lower()
         allowed_branches = _split_multi_values(branch_req)
         if not student_branch:
+            missing_info.append(f"Branch / Department ({branch_req})")
             verification_notes.append(f"Branch ({branch_req}) is missing from profile.")
         elif any(b in student_branch or student_branch in b for b in allowed_branches):
             satisfied_conditions.append(f"Branch matches ({combined_student.get('branch')})")
@@ -262,6 +299,7 @@ def evaluate_single_scholarship(student, scholarship_row, uploaded_documents=Non
         student_year = str(combined_student.get("study_year") or "").strip().lower()
         allowed_years = _split_multi_values(year_req)
         if not _has_value(student_year):
+            missing_info.append(f"Current Year of Study ({year_req})")
             verification_notes.append(f"Year of study ({year_req}) is missing from profile.")
         elif any(y in student_year or student_year in y for y in allowed_years):
             satisfied_conditions.append(f"Year of study matches ({combined_student.get('study_year')})")
@@ -273,6 +311,7 @@ def evaluate_single_scholarship(student, scholarship_row, uploaded_documents=Non
         student_sem = str(combined_student.get("semester") or "").strip().lower()
         allowed_sems = _split_multi_values(sem_req)
         if not _has_value(student_sem):
+            missing_info.append(f"Current Semester ({sem_req})")
             verification_notes.append(f"Semester ({sem_req}) is missing from profile.")
         elif student_sem in allowed_sems:
             satisfied_conditions.append(f"Semester matches ({combined_student.get('semester')})")
@@ -284,11 +323,12 @@ def evaluate_single_scholarship(student, scholarship_row, uploaded_documents=Non
     if _has_value(gender_req) and str(gender_req).strip().lower() != "all":
         student_gender = str(combined_student.get("gender") or "").strip()
         if not _has_value(student_gender):
+            missing_info.append(f"Gender ({gender_req} required)")
             verification_notes.append(f"Gender requirement ({gender_req}) is missing from profile.")
         elif student_gender.lower() == str(gender_req).strip().lower():
             satisfied_conditions.append(f"Gender matches ({student_gender})")
         else:
-            fail_reasons.append(f"Gender requirement ({gender_req}) not met.")
+            fail_reasons.append(f"Gender requirement ({gender_req}) not met (yours: {student_gender}).")
 
     # 9. Disability & special scheme conditions
     uploaded_names = {
@@ -297,13 +337,16 @@ def evaluate_single_scholarship(student, scholarship_row, uploaded_documents=Non
     }
     dis_req = str(sch.get("disability_requirement") or "No").strip().lower()
     if dis_req == "yes":
-        has_dis_profile = str(combined_student.get("disability_status") or "").strip().lower() in {"yes", "true", "1"}
-        if "disability certificate" not in uploaded_names and not has_dis_profile:
+        dis_status = str(combined_student.get("disability_status") or "").strip().lower()
+        if dis_status == "no" and "disability certificate" not in uploaded_names:
+            fail_reasons.append("Requires >= 40% Disability / UDID status (profile indicates No).")
+        elif dis_status in {"yes", "true", "1"} or "disability certificate" in uploaded_names:
+            satisfied_conditions.append("Disability status/certificate present (official verification required)")
+        else:
+            missing_info.append("Disability status (>= 40%) or Disability Certificate / UDID card")
             verification_notes.append(
                 "Requires >= 40% Disability Certificate / UDID card verification."
             )
-        else:
-            satisfied_conditions.append("Disability status/certificate present for review")
 
     other_cond = str(sch.get("other_conditions") or "").strip()
     if other_cond:
@@ -316,6 +359,14 @@ def evaluate_single_scholarship(student, scholarship_row, uploaded_documents=Non
             verification_notes.append("Requires confirmation that Class XII score is above board's 80th percentile.")
         elif "aptitude test" in lower_cond:
             verification_notes.append("Selection requires qualifying the provider's online aptitude test.")
+
+    # Note when key eligibility data came from an unverified uploaded document rather than saved profile
+    for conf in doc_confirmations:
+        field_key = conf.get("field")
+        if not _has_value(base_student.get(field_key)) and _has_value(combined_student.get(field_key)):
+            verification_notes.append(
+                f"{conf['label']} ({conf['extracted_value']}) was read from unverified '{conf['source_document']}' — save to profile and await official verification."
+            )
 
     # 10. Document gap analysis
     required_docs = _extract_required_doc_list(sch, scholarship_docs_map)
@@ -340,21 +391,42 @@ def evaluate_single_scholarship(student, scholarship_row, uploaded_documents=Non
     # Strict rule: never mark Eligible if mandatory criteria failed or mandatory information/verification is missing
     if fail_reasons:
         category = "Not Eligible"
-    elif verification_notes or not _has_value(student_course) or not _has_value(student_state) or not _has_value(student_cat):
-        category = "Potentially Eligible"
+    elif missing_info or verification_notes:
+        category = "Needs More Information"
     else:
         category = "Eligible"
 
     if category == "Eligible":
         match_explanation = (
-            f"You satisfy all known eligibility criteria ({len(satisfied_conditions)} condition(s) matched)."
+            f"Potentially eligible based on available profile information ({len(satisfied_conditions)} condition(s) matched). "
+            "Official document verification and portal approval remain separate steps."
         )
-    elif category == "Potentially Eligible":
+    elif category == "Needs More Information":
         match_explanation = (
-            f"You meet {len(satisfied_conditions)} core condition(s), but {len(verification_notes)} item(s) need verification or completion."
+            f"Eligibility cannot yet be fully confirmed: {len(satisfied_conditions)} condition(s) matched, "
+            f"while {len(missing_info) + len(verification_notes)} item(s) need completion, confirmation, or document review."
         )
     else:
-        match_explanation = f"Does not qualify due to {len(fail_reasons)} unmet mandatory criterion/criteria."
+        match_explanation = f"Not eligible: fails {len(fail_reasons)} mandatory requirement(s)."
+
+    next_steps = []
+    if category == "Not Eligible":
+        next_steps.append("You do not meet the mandatory criteria above for this scheme.")
+    else:
+        if missing_info:
+            next_steps.append("Complete missing profile details in My Profile: " + ", ".join(dict.fromkeys(missing_info)) + ".")
+        if doc_gap["missing_documents"]:
+            next_steps.append(
+                "Upload missing required document(s): " + ", ".join(m["document"] for m in doc_gap["missing_documents"]) + "."
+            )
+        if doc_gap["unreadable_or_expired_documents"] or mismatch_docs:
+            next_steps.append("Resolve unreadable, expired, or mismatched documents in Document Upload.")
+        if doc_gap["requires_verification_documents"]:
+            next_steps.append("Wait for official document verification by an administrator / scholarship portal.")
+        if verification_notes and not missing_info and not doc_gap["missing_documents"]:
+            next_steps.append("Confirm the scheme-specific condition(s) above on the provider's official portal.")
+        if not next_steps:
+            next_steps.append("Verify the official application deadline and submit on the provider's portal.")
 
     return {
         "scholarship": sch,
@@ -362,29 +434,51 @@ def evaluate_single_scholarship(student, scholarship_row, uploaded_documents=Non
         "match_explanation": match_explanation,
         "satisfied_conditions": list(dict.fromkeys(satisfied_conditions)),
         "reasons": list(dict.fromkeys(fail_reasons)),
+        "missing_info": list(dict.fromkeys(missing_info)),
         "verification_notes": list(dict.fromkeys(verification_notes)),
+        "next_steps": list(dict.fromkeys(next_steps)),
         "required_documents": doc_gap["required_documents"],
         "available_documents": doc_gap["available_documents"],
         "missing_documents": doc_gap["missing_documents"],
         "requires_verification_documents": doc_gap["requires_verification_documents"],
         "unreadable_or_expired_documents": doc_gap["unreadable_or_expired_documents"],
+        "officially_verified_documents": doc_gap["officially_verified_documents"],
         "readiness_percent": doc_gap["readiness_percent"],
     }
 
 
 def evaluate_scholarships_for_student(student, scholarships_df, uploaded_documents=None, scholarship_docs_map=None):
-    """Evaluate all scholarships and group into Eligible, Potentially Eligible, and Not Eligible."""
+    """Evaluate all scholarships and group into Eligible, Needs More Information, and Not Eligible."""
     if scholarships_df is None:
-        return {"eligible": [], "potentially_eligible": [], "not_eligible": [], "all": []}
+        return {
+            "eligible": [],
+            "needs_more_information": [],
+            "potentially_eligible": [],
+            "not_eligible": [],
+            "all": [],
+        }
 
     if isinstance(scholarships_df, pd.DataFrame):
         if scholarships_df.empty:
-            return {"eligible": [], "potentially_eligible": [], "not_eligible": [], "all": []}
+            return {
+                "eligible": [],
+                "needs_more_information": [],
+                "potentially_eligible": [],
+                "not_eligible": [],
+                "all": [],
+            }
         records = scholarships_df.to_dict(orient="records")
     else:
         records = list(scholarships_df)
 
-    grouped = {"eligible": [], "potentially_eligible": [], "not_eligible": [], "all": []}
+    needs_info_list = []
+    grouped = {
+        "eligible": [],
+        "needs_more_information": needs_info_list,
+        "potentially_eligible": needs_info_list,
+        "not_eligible": [],
+        "all": [],
+    }
     for row in records:
         evaluation = evaluate_single_scholarship(
             student,
@@ -395,8 +489,8 @@ def evaluate_scholarships_for_student(student, scholarships_df, uploaded_documen
         grouped["all"].append(evaluation)
         if evaluation["category"] == "Eligible":
             grouped["eligible"].append(evaluation)
-        elif evaluation["category"] == "Potentially Eligible":
-            grouped["potentially_eligible"].append(evaluation)
+        elif evaluation["category"] == "Needs More Information":
+            needs_info_list.append(evaluation)
         else:
             grouped["not_eligible"].append(evaluation)
 
