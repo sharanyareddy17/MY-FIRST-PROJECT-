@@ -8,6 +8,10 @@ import mysql.connector
 from mysql.connector import Error
 import pandas as pd
 import streamlit as st
+from dotenv import load_dotenv
+import os
+
+load_dotenv()
 
 
 # ---------------------------------------
