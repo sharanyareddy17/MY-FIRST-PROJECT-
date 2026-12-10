@@ -1,19 +1,23 @@
 
-
+import os
 import mysql.connector
-import pandas as pd
+from dotenv import load_dotenv
 
+load_dotenv()
 
-# Database connection
 def get_database():
     try:
         connection = mysql.connector.connect(
-            host="localhost",
-            user="root",
-            password="170308",
-            database="scholarship_portal"
+            host=os.getenv("DB_HOST"),
+            port=int(os.getenv("DB_PORT", "4000")),
+            user=os.getenv("DB_USER"),
+            password=os.getenv("DB_PASSWORD"),
+            database=os.getenv("DB_NAME", "scholarship_portal"),
+            ssl_disabled=False,
+            connection_timeout=15
         )
 
+        print("TiDB Cloud Connected Successfully!")
         return connection
 
     except mysql.connector.Error as error:
@@ -21,26 +25,16 @@ def get_database():
         return None
 
 
-# Fetch all scholarship records
-def get_all_scholarships():
+if __name__ == "__main__":
     connection = get_database()
 
-    if connection is None:
-        return pd.DataFrame()
+    if connection:
+        cursor = connection.cursor()
+        cursor.execute("SHOW TABLES")
 
-    try:
-        cursor = connection.cursor(dictionary=True)
-        cursor.execute("SELECT * FROM scholarships")
+        print("Tables in database:")
+        for table in cursor.fetchall():
+            print(table[0])
 
-        records = cursor.fetchall()
-
-        return pd.DataFrame(records)
-
-    except mysql.connector.Error as error:
-        print("Error fetching scholarships:", error)
-        return pd.DataFrame()
-
-    finally:
-        if connection.is_connected():
-            cursor.close()
-            connection.close()
+        cursor.close()
+        connection.close()

@@ -34,10 +34,13 @@ def get_database():
             )
 
         connection = mysql.connector.connect(
-            host=os.getenv("DB_HOST", "localhost"),
-            user=os.getenv("DB_USER", "root"),
+            host=os.getenv("DB_HOST"),
+            port=int(os.getenv("DB_PORT", "4000")),
+            user=os.getenv("DB_USER"),
             password=db_password,
             database=os.getenv("DB_NAME", "scholarship_portal"),
+            ssl_disabled=False,
+            connection_timeout=15,
         )
         return connection
     except mysql.connector.Error as error:
