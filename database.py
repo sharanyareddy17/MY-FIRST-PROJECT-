@@ -22,8 +22,18 @@ load_dotenv()
 @st.cache_resource(show_spinner=False)
 def _get_connection_pool():
     """Create one small connection pool per Streamlit server process."""
+    # Streamlit Cloud secrets take precedence; environment variables remain supported locally.
+    db_host = os.getenv("DB_HOST", "")
+    db_port = os.getenv("DB_PORT", "4000")
+    db_user = os.getenv("DB_USER", "")
     db_password = os.getenv("DB_PASSWORD", "")
+    db_name = os.getenv("DB_NAME", "scholarship_portal")
     try:
+        db_host = st.secrets.get("DB_HOST", db_host)
+        db_port = st.secrets.get("DB_PORT", db_port)
+        db_user = st.secrets.get("DB_USER", db_user)
+        db_password = st.secrets.get("DB_PASSWORD", db_password)
+        db_name = st.secrets.get("DB_NAME", db_name)
         mysql_secrets = st.secrets.get("mysql", {})
         db_password = mysql_secrets.get("password", db_password)
     except Exception:
@@ -36,11 +46,11 @@ def _get_connection_pool():
         )
 
     config = {
-        "host": os.getenv("DB_HOST"),
-        "port": int(os.getenv("DB_PORT", "4000")),
-        "user": os.getenv("DB_USER"),
+        "host": db_host,
+        "port": int(db_port),
+        "user": db_user,
         "password": db_password,
-        "database": os.getenv("DB_NAME", "scholarship_portal"),
+        "database": db_name,
         "ssl_disabled": False,
         "connection_timeout": 10,
         "pool_name": "scholarconnect_pool",
@@ -412,6 +422,29 @@ def authenticate_student_account(email, password):
             connection.rollback()
         except Error:
             pass
+        return None
+    finally:
+        if cursor is not None:
+            cursor.close()
+        connection.close()
+
+
+def get_student_account_by_id(account_id):
+    """Fetch only the non-secret account fields needed to restore a signed login cookie."""
+    if not account_id:
+        return None
+    connection = get_database()
+    if connection is None:
+        return None
+    cursor = None
+    try:
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            "SELECT account_id, student_id, email FROM student_accounts WHERE account_id = %s LIMIT 1",
+            (int(account_id),),
+        )
+        return cursor.fetchone()
+    except Error:
         return None
     finally:
         if cursor is not None:

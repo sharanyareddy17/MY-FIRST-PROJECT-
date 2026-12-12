@@ -1,5 +1,10 @@
 import os
 import re
+import hmac
+import hashlib
+import time
+from datetime import timedelta
+import extra_streamlit_components as stx
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 import streamlit as st
@@ -10,6 +15,7 @@ from database import (
     ensure_schema_extensions,
     backfill_known_scholarship_deadlines,
     authenticate_student_account,
+    get_student_account_by_id,
     create_student_account,
     link_student_account_to_profile,
     link_unlinked_account_by_email,
@@ -66,7 +72,7 @@ st.set_page_config(
     page_title="ScholarConnect | Scholarship Portal",
     page_icon="🎓",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="auto"
 )
 
 
@@ -303,6 +309,27 @@ div[data-testid="stChatMessage"] {
 .status-ineligible { background: #FCE8E6; color: #C5221F; border: 1px solid #FAD2CF; }
 .status-pending { background: #E8F0FE; color: #1967D2; border: 1px solid #D2E3FC; }
 
+
+/* Responsive layout for phones and small tablets */
+@media (max-width: 768px) {
+  .block-container { padding: 1rem 0.85rem 2rem 0.85rem !important; }
+  [data-testid="stHorizontalBlock"] { flex-wrap: wrap !important; gap: 0.65rem !important; }
+  [data-testid="stHorizontalBlock"] > [data-testid="column"] {
+    flex: 1 1 100% !important; width: 100% !important; min-width: 100% !important;
+  }
+  .main-title { font-size: 23px !important; }
+  .portal-banner { padding: 17px !important; }
+  .portal-banner h2 { font-size: 21px !important; }
+  .metric-card, .profile-card, .service-card { padding: 13px !important; min-height: auto !important; }
+  .metric-value { font-size: 22px !important; }
+  div[data-testid="stButton"] button, div[data-testid="stFormSubmitButton"] button {
+    min-height: 44px !important; width: 100% !important; white-space: normal !important;
+  }
+  input, textarea, [data-baseweb="select"] { font-size: 16px !important; }
+  [data-testid="stFileUploader"] section { padding: 0.75rem !important; }
+  [data-testid="stDataFrame"], [data-testid="stTable"] { overflow-x: auto !important; }
+}
+
 </style>
 """, unsafe_allow_html=True)
 
@@ -429,6 +456,10 @@ def _get_document_download_bytes(doc):
 
 
 def _logout():
+    try:
+        login_cookie_manager.delete("scholarconnect_login", key="scholarconnect_login_deleter")
+    except Exception:
+        pass
     for key in (
         "user_role", "account_id", "auth_email", "student_id", "student_profile",
         "profile_saved", "documents", "applications", "main_menu", "pending_menu",
@@ -619,6 +650,70 @@ def _render_student_status_panel(status_summary):
 
 
 # --------------------------------------------------
+# PERSISTENT STUDENT LOGIN (signed 30-day browser cookie)
+# --------------------------------------------------
+def _auth_cookie_secret():
+    """Read the signing secret from Streamlit secrets or environment."""
+    secret = os.getenv("AUTH_COOKIE_SECRET", "")
+    try:
+        auth_settings = st.secrets.get("auth", {})
+        secret = auth_settings.get("cookie_secret", secret)
+    except Exception:
+        pass
+    return str(secret).strip()
+
+
+def _make_login_cookie(account_id):
+    secret = _auth_cookie_secret()
+    if not secret:
+        return None
+    expires = int(time.time()) + 30 * 24 * 60 * 60
+    payload = f"{int(account_id)}.{expires}"
+    signature = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{payload}.{signature}"
+
+
+def _read_login_cookie(value):
+    secret = _auth_cookie_secret()
+    if not secret or not value:
+        return None
+    try:
+        account_id_text, expires_text, supplied_sig = str(value).split(".", 2)
+        payload = f"{int(account_id_text)}.{int(expires_text)}"
+        expected_sig = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected_sig, supplied_sig) or int(expires_text) < int(time.time()):
+            return None
+        return int(account_id_text)
+    except (ValueError, TypeError):
+        return None
+
+
+def _restore_student_login(cookie_manager):
+    """Restore a student session after refresh using a signed, expiring cookie."""
+    if st.session_state.get("user_role"):
+        return
+    try:
+        account_id = _read_login_cookie(cookie_manager.get("scholarconnect_login"))
+        if account_id:
+            account = get_student_account_by_id(account_id)
+            if account:
+                _load_student_session(account)
+    except Exception:
+        # If cookies are unavailable or invalid, safely show the login screen.
+        return
+
+
+def _persist_student_login(cookie_manager, account_id):
+    token = _make_login_cookie(account_id)
+    if token:
+        cookie_manager.set(
+            "scholarconnect_login", token,
+            expires_at=datetime.now() + timedelta(days=30),
+            key="scholarconnect_login_setter",
+        )
+
+
+# --------------------------------------------------
 # 5. SESSION STATE & INITIALIZATION
 # --------------------------------------------------
 
@@ -699,6 +794,9 @@ def _sync_session_document(doc_record, file_bytes=None):
 # 6. LOGIN / AUTHENTICATION GATE
 # --------------------------------------------------
 
+login_cookie_manager = stx.CookieManager(key="scholarconnect_cookie_manager")
+_restore_student_login(login_cookie_manager)
+
 if not st.session_state.get("user_role"):
     st.markdown(
         "<div style='text-align:center;padding:25px 0 8px 0;'>"
@@ -720,11 +818,14 @@ if not st.session_state.get("user_role"):
             with st.form("student_login_form"):
                 login_email = st.text_input("Registered email", key="login_email")
                 login_password = st.text_input("Password", type="password", key="login_password")
+                remember_login = st.checkbox("Keep me signed in on this device for 30 days", value=True, key="remember_student_login")
                 login_submit = st.form_submit_button("Login", use_container_width=True, type="primary")
             if login_submit:
                 account = authenticate_student_account(login_email, login_password)
                 if account:
                     _load_student_session(account)
+                    if remember_login:
+                        _persist_student_login(login_cookie_manager, account["account_id"])
                     st.rerun()
                 else:
                     st.error("Invalid email or password. If you are new, create a student account first.")
@@ -839,6 +940,10 @@ with st.sidebar:
         Helping students access opportunities.
     </div>
     """, unsafe_allow_html=True)
+
+# Consistent in-page navigation for mobile users (Streamlit's sidebar may be collapsed).
+if menu != "Home":
+    st.button("← Back to Dashboard", key="mobile_back_to_dashboard", on_click=go_to_page, args=("Home",))
 
 
 # 7. HOME DASHBOARD
