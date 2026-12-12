@@ -32,7 +32,6 @@ from database import (
     admin_link_student_account,
     save_student_profile_record,
     sync_discovered_scholarships,
-    update_document_verification_admin,
     upsert_application,
     upsert_scholarship_matches,
     upsert_student_document,
@@ -462,13 +461,13 @@ def _build_student_status_summary(profile, documents, applications, grouped_eval
         recognition_status = ", ".join(rec_parts)
 
         if verified_count == doc_count:
-            review_status = "Verified (Admin Approved)"
+            review_status = "All Documents Recognized"
         elif verified_count > 0:
-            review_status = f"Partially Verified ({verified_count}/{doc_count} Admin Approved)"
+            review_status = "Some Documents Need a Check"
         elif mismatch_count > 0 or unreadable_count > 0:
             review_status = "Action Required (Mismatch / Unreadable)"
         else:
-            review_status = f"Awaiting Official Review ({awaiting_review_count} Pending)"
+            review_status = "Documents Uploaded"
 
     if grouped_eval and profile:
         elig_n = len(grouped_eval.get("eligible", []))
@@ -532,7 +531,7 @@ def _render_student_status_panel(status_summary):
         else:
             r_cls = "status-potential" if status_summary["doc_count"] > 0 else "status-pending"
         st.markdown(
-            f'<div class="profile-card"><b>Documents & Review</b><br>'
+            f'<div class="profile-card"><b>Documents</b><br>'
             f'<span class="status-pill status-pending">{status_summary["doc_submission_status"]}</span><br>'
             f'<small>OCR: {status_summary["recognition_status"]}</small><br>'
             f'<span class="status-pill {r_cls}">{r_label}</span></div>',
@@ -582,17 +581,18 @@ if "helpdesk_messages" not in st.session_state:
     ]
 
 
-def _sync_session_document(doc_record):
-    """Update the student's document list and persist the recognized document in MySQL."""
+def _sync_session_document(doc_record, file_bytes=None):
+    """Save the recognized document and its original file bytes to the signed-in student account."""
+    if file_bytes is not None:
+        doc_record["document_data"] = file_bytes
     target_type = normalize_document_name(doc_record.get("name"))
     doc_record["name"] = target_type
 
-    # OCR/type recognition is not the same as official authenticity verification.
-    # Keep a clear status instead of showing a vague "Verification Needed" label.
+    # Recognition and saving are automatic. No administrator approval is required.
     current_status = str(doc_record.get("verification_status") or "").strip()
-    if not current_status or current_status.lower() in {"verification needed", "pending verification", "needs verification"}:
-        has_recognition = bool(doc_record.get("detected_type") or doc_record.get("extracted_text") or doc_record.get("extracted_data"))
-        doc_record["verification_status"] = "Recognized – Awaiting Review" if has_recognition else "Needs Review – Could Not Read"
+    has_recognition = bool(doc_record.get("detected_type") or doc_record.get("extracted_text") or doc_record.get("extracted_data"))
+    if not current_status or "awaiting review" in current_status.lower() or "awaiting verification" in current_status.lower() or current_status.lower() in {"verification needed", "pending verification", "needs verification"}:
+        doc_record["verification_status"] = "Recognized & Saved" if has_recognition else "Needs Review – Could Not Read"
 
     replaced = False
     updated_list = []
@@ -846,8 +846,8 @@ if menu == "Home":
     with right:
         st.markdown('<div class="section-heading">Important Information</div>', unsafe_allow_html=True)
         st.markdown("""<div class="announcement">
-            <b>📢 Verification & Official Approval Notice</b><br>
-            OCR document recognition is not official verification. Documents are only marked <b>Verified</b> after authorized administrator review, and scholarship approval happens on the provider's official portal.
+            <b>📢 Document Information</b><br>
+            OCR extracts readable information from uploaded documents. Administrators can view documents, but their approval is not required.
         </div>""", unsafe_allow_html=True)
 
     st.markdown('<div class="section-heading">Your Overview</div>', unsafe_allow_html=True)
@@ -1414,10 +1414,10 @@ elif menu == "Document Upload":
     )
 
     st.markdown(
-        '<div class="subtitle">Upload PDF, JPG, or PNG documents. ScholarConnect analyzes document type, extracts available details, and tracks verification status.</div>',
+        '<div class="subtitle">Upload PDF, JPG, or PNG documents. ScholarConnect analyzes document type and extracts available details.</div>',
         unsafe_allow_html=True
     )
-    st.caption("ScholarConnect can recognize document type and extract readable information. This does not certify that a document is genuine; official verification is a separate review step.")
+    st.caption("ScholarConnect recognizes document types and extracts readable information. Administrators can view uploaded documents, but no admin approval is required.")
     st.write("")
 
     if not st.session_state.get("student_id") or not st.session_state.get("profile_saved"):
@@ -1447,7 +1447,7 @@ elif menu == "Document Upload":
                         student_id=st.session_state.get("student_id"),
                         student_profile=st.session_state.get("student_profile"),
                     )
-                    saved_ok, save_message = _sync_session_document(analyzed)
+                    saved_ok, save_message = _sync_session_document(analyzed, uploaded_file.getvalue())
 
                 if saved_ok:
                     st.success(
@@ -1466,21 +1466,21 @@ elif menu == "Document Upload":
         if st.session_state.documents:
             for idx, doc in enumerate(st.session_state.documents):
                 comparison = compare_document_with_profile(doc, st.session_state.student_profile)
-                v_status = doc.get("verification_status", "Recognized – Awaiting Review")
+                v_status = doc.get("verification_status", "Recognized & Saved")
                 with st.container(border=True):
                     c1, c2 = st.columns([3, 1.5])
                     with c1:
                         st.markdown(f"**Document Name:** {doc.get('name', 'Document')} — `{doc.get('filename', '')}`")
                         st.write(f"**Detected Document Type:** {doc.get('detected_type', doc.get('name', 'Unknown'))}")
                         st.write(f"**Recognition Status:** {comparison['recognition_status']}")
-                        st.write(f"**Needs Review:** {'No (Officially Verified)' if not comparison['needs_review'] else 'Yes'}")
+                        st.write(f"**Please Check Details:** {'No (Officially Verified)' if not comparison['needs_review'] else 'Yes'}")
 
                         if v_status.lower() == "verified":
-                            st.success(f"**Verification Status:** {v_status}")
+                            st.success(f"**Document Status:** {v_status}")
                         elif comparison["mismatches"] or "mismatch" in v_status.lower() or "could not read" in v_status.lower() or "expired" in v_status.lower() or "needs review" in v_status.lower():
-                            st.warning(f"**Verification Status:** {v_status}")
+                            st.warning(f"**Document Status:** {v_status}")
                         else:
-                            st.info(f"**Verification Status:** {v_status}")
+                            st.info(f"**Document Status:** {v_status}")
 
                         extracted = doc.get("extracted_data") or {}
                         if extracted:
@@ -1494,7 +1494,10 @@ elif menu == "Document Upload":
                         if comparison["missing_info"]:
                             st.warning("**Missing Information:** " + "; ".join(comparison["missing_info"]))
 
-                        st.write(f"**Next Action Required:** {comparison['next_action']}")
+                        if comparison["recognition_status"] == "Recognized" and not comparison["mismatches"]:
+                            st.write("**Next Action:** Saved successfully. You can use this document for scholarship applications.")
+                        else:
+                            st.write("**Next Action:** Please check the extracted details and update the document if needed.")
                         if doc.get("verification_notes"):
                             st.caption(doc["verification_notes"])
 
@@ -1503,6 +1506,38 @@ elif menu == "Document Upload":
                                 st.text(doc["extracted_text"][:1000])
 
                     with c2:
+                        # Download the original file from TiDB. Older uploads may only have
+                        # a local path, so try that path as a backward-compatible fallback.
+                        download_data = doc.get("document_data")
+                        if not download_data:
+                            old_path = doc.get("file_path")
+                            if old_path and os.path.isfile(old_path):
+                                try:
+                                    with open(old_path, "rb") as saved_file:
+                                        download_data = saved_file.read()
+                                except OSError:
+                                    download_data = None
+
+                        if download_data:
+                            filename = doc.get("filename") or "document"
+                            extension = os.path.splitext(filename)[1].lower()
+                            mime_type = {
+                                ".pdf": "application/pdf",
+                                ".png": "image/png",
+                                ".jpg": "image/jpeg",
+                                ".jpeg": "image/jpeg",
+                            }.get(extension, "application/octet-stream")
+                            st.download_button(
+                                "⬇️ Download",
+                                data=download_data,
+                                file_name=filename,
+                                mime=mime_type,
+                                key=f"download_student_doc_{doc.get('document_id', idx)}",
+                                use_container_width=True,
+                            )
+                        else:
+                            st.caption("Download is unavailable for this older upload. Please upload it again once to save its file permanently.")
+
                         replacement_file = st.file_uploader(
                             "Replace / Re-upload",
                             type=["pdf", "png", "jpg", "jpeg"],
@@ -1517,7 +1552,7 @@ elif menu == "Document Upload":
                                     student_id=st.session_state.get("student_id"),
                                     student_profile=st.session_state.get("student_profile"),
                                 )
-                                saved_ok, save_message = _sync_session_document(analyzed_rep)
+                                saved_ok, save_message = _sync_session_document(analyzed_rep, replacement_file.getvalue())
                                 if saved_ok:
                                     st.success(f"Replaced {doc.get('name')} successfully.")
                                 else:
@@ -1738,10 +1773,6 @@ elif menu == "Scholarship Finder":
                                     st.write(f"❌ {ms['document']}")
                             else:
                                 st.write("🎉 All required documents uploaded!")
-                            if item["requires_verification_documents"]:
-                                st.markdown("**Awaiting Official Verification:**")
-                                for rv in item["requires_verification_documents"]:
-                                    st.write(f"🔍 {rv['document']} — *{rv['verification_status']}*")
 
                         # Inline upload for missing or unreadable/expired documents
                         uploadable_gaps = [m["document"] for m in item["missing_documents"]] + [
@@ -1769,7 +1800,7 @@ elif menu == "Scholarship Finder":
                                             student_id=st.session_state.get("student_id"),
                                             student_profile=st.session_state.get("student_profile"),
                                         )
-                                        saved_ok, save_message = _sync_session_document(analyzed_inline)
+                                        saved_ok, save_message = _sync_session_document(analyzed_inline, inline_file.getvalue())
                                         if saved_ok:
                                             st.success(f"Uploaded {chosen_missing} — refreshing checklist...")
                                         else:
@@ -1861,13 +1892,36 @@ elif menu == "Scholarship Finder":
                 with tab_docs:
                     st.markdown('<div class="section-heading">My Uploaded Documents</div>', unsafe_allow_html=True)
                     if st.session_state.documents:
-                        for doc in st.session_state.documents:
+                        for doc_idx, doc in enumerate(st.session_state.documents):
                             with st.container(border=True):
-                                st.write(
-                                    f"**{doc.get('name')}** (`{doc.get('filename')}`) — "
-                                    f"Detected: `{doc.get('detected_type', doc.get('name'))}` — "
-                                    f"Status: **{doc.get('verification_status', 'Recognized – Awaiting Review')}**"
-                                )
+                                doc_col, download_col = st.columns([3, 1])
+                                with doc_col:
+                                    st.write(
+                                        f"**{doc.get('name')}** (`{doc.get('filename')}`) — "
+                                        f"Detected: `{doc.get('detected_type', doc.get('name'))}` — "
+                                        f"Status: **{doc.get('verification_status', 'Recognized & Saved')}**"
+                                    )
+                                with download_col:
+                                    saved_bytes = doc.get("document_data")
+                                    if saved_bytes:
+                                        saved_name = doc.get("filename") or "document"
+                                        saved_ext = os.path.splitext(saved_name)[1].lower()
+                                        saved_mime = {
+                                            ".pdf": "application/pdf",
+                                            ".png": "image/png",
+                                            ".jpg": "image/jpeg",
+                                            ".jpeg": "image/jpeg",
+                                        }.get(saved_ext, "application/octet-stream")
+                                        st.download_button(
+                                            "⬇️ Download",
+                                            data=saved_bytes,
+                                            file_name=saved_name,
+                                            mime=saved_mime,
+                                            key=f"download_my_docs_{doc.get('document_id', doc_idx)}",
+                                            use_container_width=True,
+                                        )
+                                    else:
+                                        st.caption("Re-upload once to enable download for this older file.")
                     else:
                         st.info("No documents uploaded yet. Go to **Document Upload** to upload your documents.")
 
@@ -2071,47 +2125,7 @@ elif menu == "Admin Dashboard":
             st.info("No student documents uploaded yet.")
         else:
             st.dataframe(docs_df, use_container_width=True, hide_index=True)
-            st.markdown('<div class="section-heading">Official Document Verification Review</div>', unsafe_allow_html=True)
-            doc_options = {
-                f"Doc #{int(row['document_id'])} — {row['full_name']} — {row['document_type']} ({row['verification_status']})": int(row["document_id"])
-                for _, row in docs_df.iterrows()
-            }
-            selected_doc_label = st.selectbox(
-                "Select Document to Review",
-                list(doc_options.keys()),
-                key="admin_doc_verify_select",
-            )
-            selected_doc_id = doc_options[selected_doc_label]
-            current_row = docs_df[docs_df["document_id"] == selected_doc_id].iloc[0]
-            admin_status_options = [
-                "Verified",
-                "Recognized – Awaiting Review",
-                "Submitted – Awaiting Verification",
-                "Information Mismatch",
-                "Needs Review – Could Not Read",
-                "Needs Review – Expired Document",
-            ]
-            cur_doc_status = str(current_row.get("verification_status") or "")
-            if cur_doc_status and cur_doc_status not in admin_status_options:
-                admin_status_options.append(cur_doc_status)
-            new_doc_status = st.selectbox(
-                "Verification Decision",
-                admin_status_options,
-                index=admin_status_options.index(cur_doc_status) if cur_doc_status in admin_status_options else 0,
-                key="admin_doc_status_select",
-            )
-            admin_doc_notes = st.text_input(
-                "Admin Verification Notes",
-                value=str(current_row.get("verification_notes") or ""),
-                key="admin_doc_notes_input",
-            )
-            if st.button("Update Document Verification Status", key="admin_doc_verify_btn", type="primary"):
-                ok_v, msg_v = update_document_verification_admin(selected_doc_id, new_doc_status, admin_doc_notes)
-                if ok_v:
-                    st.success(msg_v)
-                    st.rerun()
-                else:
-                    st.error(msg_v)
+            st.caption("Documents are view-only for administrators. No approval or verification action is required.")
 
     with admin_tabs[2]:
         matches_df = get_student_matches_admin(selected_student_id)

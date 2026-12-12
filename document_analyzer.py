@@ -10,8 +10,7 @@ import os
 import re
 import shutil
 from pathlib import Path
-
-from PIL import Image
+from PIL import Image, ImageOps, ImageEnhance, ImageFilter
 from pypdf import PdfReader
 
 try:
@@ -133,47 +132,87 @@ def save_uploaded_file_securely(file_bytes, original_filename, student_id=None, 
     return str(dest_path), safe_name
 
 
-def extract_text_from_document(file_bytes, filename):
-    """Extract text from PDF, JPG, or PNG bytes.
 
-    Returns (extracted_text, extraction_method, ocr_available).
-    """
+def extract_text_from_document(file_bytes, filename):
+    """Extract text from PDF, JPG, or PNG bytes using OCR preprocessing."""
     ext = Path(filename or "").suffix.lower()
 
     if ext == ".pdf":
         try:
             reader = PdfReader(io.BytesIO(file_bytes))
             pages_text = []
+
             for page in reader.pages[:10]:
                 pages_text.append(page.extract_text() or "")
+
             combined = "\n".join(pages_text).strip()
+
             if combined:
                 return combined, "PDF Text Extraction (pypdf)", True
-            return "", "PDF Text Extraction (scanned/image PDF — no embedded text)", False
+
+            return "", "Scanned PDF — OCR support required", False
+
         except Exception as exc:
             return "", f"PDF extraction error: {exc}", False
 
     if ext in {".png", ".jpg", ".jpeg"}:
         tesseract_cmd = _find_tesseract_executable()
+
         if pytesseract is None or not tesseract_cmd:
-            return "", "Image OCR unavailable (Tesseract executable not installed)", False
+            return "", "Image OCR unavailable (Tesseract not installed)", False
 
         try:
             pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
-            if cv2 is not None and np is not None:
-                arr = np.frombuffer(file_bytes, dtype=np.uint8)
-                img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-                if img is not None:
-                    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-                    _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-                    pil_img = Image.fromarray(thresh)
-                else:
-                    pil_img = Image.open(io.BytesIO(file_bytes))
-            else:
-                pil_img = Image.open(io.BytesIO(file_bytes))
 
-            text = pytesseract.image_to_string(pil_img) or ""
-            return text.strip(), "Image OCR (pytesseract)", True
+            # Open image and correct its orientation.
+            pil_img = Image.open(io.BytesIO(file_bytes))
+            pil_img = ImageOps.exif_transpose(pil_img)
+            pil_img = pil_img.convert("RGB")
+
+            # Resize small images to improve OCR readability.
+            max_dimension = 2200
+            if max(pil_img.size) < max_dimension:
+                scale = max_dimension / max(pil_img.size)
+                new_size = (
+                    int(pil_img.width * scale),
+                    int(pil_img.height * scale)
+                )
+                pil_img = pil_img.resize(
+                    new_size,
+                    Image.Resampling.LANCZOS
+                )
+
+            # Prepare enhanced grayscale image.
+            gray = ImageOps.grayscale(pil_img)
+            gray = ImageOps.autocontrast(gray)
+            gray = ImageEnhance.Contrast(gray).enhance(1.5)
+            gray = gray.filter(ImageFilter.SHARPEN)
+
+            # Prepare a second black-and-white version.
+            threshold = gray.point(
+                lambda pixel: 255 if pixel > 160 else 0
+            )
+
+            # Try two OCR modes and choose the more readable result.
+            results = []
+
+            for image in [gray, threshold]:
+                for psm in [6, 11]:
+                    text = pytesseract.image_to_string(
+                        image,
+                        lang="eng",
+                        config=f"--oem 3 --psm {psm}",
+                        timeout=30
+                    )
+                    results.append(text.strip())
+
+            best_text = max(
+                results,
+                key=lambda value: sum(char.isalnum() for char in value)
+            )
+
+            return best_text, "Enhanced Image OCR (pytesseract)", True
+
         except Exception as exc:
             return "", f"Image OCR error: {exc}", False
 

@@ -114,8 +114,9 @@ def ensure_schema_extensions():
             ("detected_type", "VARCHAR(100) DEFAULT NULL"),
             ("extracted_text", "MEDIUMTEXT DEFAULT NULL"),
             ("extracted_data", "TEXT DEFAULT NULL"),
-            ("verification_status", "VARCHAR(100) DEFAULT 'Recognized – Awaiting Review'"),
+            ("verification_status", "VARCHAR(100) DEFAULT 'Recognized & Saved'"),
             ("verification_notes", "TEXT DEFAULT NULL"),
+            ("document_data", "LONGBLOB DEFAULT NULL"),
             ("updated_at", "TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP"),
         ]
         for col_name, col_def in document_additions:
@@ -133,11 +134,10 @@ def ensure_schema_extensions():
         col_len_row = cursor.fetchone()
         if col_len_row and col_len_row[0] is not None and int(col_len_row[0]) < 100:
             cursor.execute(
-                "ALTER TABLE documents MODIFY COLUMN verification_status VARCHAR(100) DEFAULT 'Recognized – Awaiting Review'"
+                "ALTER TABLE documents MODIFY COLUMN verification_status VARCHAR(100) DEFAULT 'Recognized & Saved'"
             )
 
-        # Migrate old generic labels to an explicit recognition/review status.
-        # This never marks documents as officially verified.
+        # Remove obsolete admin-waiting labels. Recognition is automatic; no admin approval is required.
         cursor.execute(
             """
             UPDATE documents
@@ -145,7 +145,7 @@ def ensure_schema_extensions():
                 WHEN COALESCE(detected_type, '') <> ''
                      OR COALESCE(extracted_text, '') <> ''
                      OR COALESCE(extracted_data, '') <> ''
-                THEN 'Recognized – Awaiting Review'
+                THEN 'Recognized & Saved'
                 ELSE 'Needs Review – Could Not Read'
             END
             WHERE LOWER(TRIM(COALESCE(verification_status, ''))) IN
@@ -155,8 +155,16 @@ def ensure_schema_extensions():
         cursor.execute(
             """
             UPDATE documents
-            SET verification_status = 'Submitted – Awaiting Verification'
-            WHERE LOWER(TRIM(COALESCE(verification_status, ''))) = 'pending manual review (ocr unavailable)'
+            SET verification_status = CASE
+                WHEN COALESCE(detected_type, '') <> ''
+                     OR COALESCE(extracted_text, '') <> ''
+                     OR COALESCE(extracted_data, '') <> ''
+                THEN 'Recognized & Saved'
+                ELSE 'Needs Review – Could Not Read'
+            END
+            WHERE LOWER(TRIM(COALESCE(verification_status, ''))) LIKE '%awaiting review%'
+               OR LOWER(TRIM(COALESCE(verification_status, ''))) LIKE '%awaiting verification%'
+               OR LOWER(TRIM(COALESCE(verification_status, ''))) = 'pending manual review (ocr unavailable)'
             """
         )
 
@@ -833,7 +841,7 @@ def get_student_by_id(student_id):
 # ---------------------------------------
 
 def upsert_student_document(student_id, doc_info):
-    """Save or replace an analyzed student document in MySQL `documents` table."""
+    """Save or replace document metadata, OCR results, and original file bytes in TiDB."""
     if not student_id:
         return False, "No student_id available.", None
 
@@ -846,9 +854,10 @@ def upsert_student_document(student_id, doc_info):
         cursor = connection.cursor(dictionary=True)
         doc_type = doc_info.get("name") or doc_info.get("document_type") or "Other"
         extracted_json = json.dumps(doc_info.get("extracted_data") or {}, ensure_ascii=False)
+        document_data = doc_info.get("document_data")
 
         cursor.execute(
-            "SELECT document_id, file_path FROM documents WHERE student_id = %s AND document_type = %s LIMIT 1",
+            "SELECT document_id FROM documents WHERE student_id = %s AND document_type = %s LIMIT 1",
             (student_id, doc_type),
         )
         existing = cursor.fetchone()
@@ -859,6 +868,7 @@ def upsert_student_document(student_id, doc_info):
                 UPDATE documents
                 SET file_name = %s,
                     file_path = %s,
+                    document_data = COALESCE(%s, document_data),
                     upload_status = %s,
                     detected_type = %s,
                     extracted_text = %s,
@@ -870,42 +880,48 @@ def upsert_student_document(student_id, doc_info):
                 (
                     doc_info.get("filename"),
                     doc_info.get("file_path"),
+                    document_data,
                     doc_info.get("upload_status") or "Replaced",
                     doc_info.get("detected_type"),
                     doc_info.get("extracted_text"),
                     extracted_json,
-                    doc_info.get("verification_status") or "Recognized – Awaiting Review",
+                    doc_info.get("verification_status") or "Recognized & Saved",
                     doc_info.get("verification_notes"),
                     existing["document_id"],
                 ),
             )
             connection.commit()
-            return True, "Document replaced and updated in database.", existing["document_id"]
+            return True, "Document file and details saved successfully.", existing["document_id"]
 
         cursor.execute(
             """
             INSERT INTO documents (
-                student_id, document_type, file_name, file_path, upload_status,
+                student_id, document_type, file_name, file_path, document_data, upload_status,
                 detected_type, extracted_text, extracted_data, verification_status, verification_notes
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 student_id,
                 doc_type,
                 doc_info.get("filename"),
                 doc_info.get("file_path"),
+                document_data,
                 "Uploaded",
                 doc_info.get("detected_type"),
                 doc_info.get("extracted_text"),
                 extracted_json,
-                doc_info.get("verification_status") or "Recognized - Awaiting Review",
+                doc_info.get("verification_status") or "Recognized & Saved",
                 doc_info.get("verification_notes"),
             ),
         )
         connection.commit()
-        return True, "Document saved to database.", cursor.lastrowid
+        return True, "Document file and details saved successfully.", cursor.lastrowid
     except Error as error:
+        try:
+            connection.rollback()
+        except Error:
+            pass
         return False, f"Database error saving document: {error}", None
     finally:
         if cursor is not None:
@@ -914,6 +930,7 @@ def upsert_student_document(student_id, doc_info):
 
 
 def get_student_documents(student_id):
+    """Fetch only the signed-in student's documents, including stored original file bytes."""
     if not student_id:
         return []
     connection = get_database()
@@ -941,11 +958,12 @@ def get_student_documents(student_id):
                 "name": row.get("document_type"),
                 "filename": row.get("file_name"),
                 "file_path": row.get("file_path"),
+                "document_data": row.get("document_data"),
                 "upload_status": row.get("upload_status"),
                 "detected_type": row.get("detected_type") or row.get("document_type"),
                 "extracted_text": row.get("extracted_text") or "",
                 "extracted_data": parsed_data,
-                "verification_status": row.get("verification_status") or "Recognized – Awaiting Review",
+                "verification_status": row.get("verification_status") or "Recognized & Saved",
                 "verification_notes": row.get("verification_notes") or "",
                 "uploaded_at": str(row.get("uploaded_at") or ""),
             })
@@ -1407,39 +1425,6 @@ def get_all_student_documents_admin(student_id=None):
             cursor.close()
         connection.close()
 
-
-def update_document_verification_admin(document_id, verification_status, verification_notes=""):
-    """Allow authorized admin to update official document verification status in MySQL."""
-    if not document_id or not (verification_status or "").strip():
-        return False, "Select a valid document and verification status."
-    connection = get_database()
-    if connection is None:
-        return False, "Database unavailable."
-    cursor = None
-    try:
-        cursor = connection.cursor()
-        cursor.execute(
-            """
-            UPDATE documents
-            SET verification_status = %s,
-                verification_notes = %s
-            WHERE document_id = %s
-            """,
-            (verification_status.strip(), (verification_notes or "").strip(), int(document_id)),
-        )
-        connection.commit()
-        if cursor.rowcount == 0:
-            cursor.execute("SELECT document_id FROM documents WHERE document_id = %s LIMIT 1", (int(document_id),))
-            if not cursor.fetchone():
-                return False, "Document record not found."
-        return True, f"Document #{document_id} status updated to '{verification_status.strip()}'."
-    except Error as error:
-        connection.rollback()
-        return False, f"Database error updating document status: {error}"
-    finally:
-        if cursor is not None:
-            cursor.close()
-        connection.close()
 
 
 def get_unlinked_student_accounts_admin():
