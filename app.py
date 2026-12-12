@@ -753,40 +753,49 @@ if "helpdesk_messages" not in st.session_state:
 
 
 def _sync_session_document(doc_record, file_bytes=None):
-    """Save the recognized document and its original file bytes to the signed-in student account."""
-    if file_bytes is not None:
-        doc_record["document_data"] = file_bytes
+    """Persist the original file in TiDB, then keep only lightweight metadata in session."""
+    if not st.session_state.get("student_id") or not st.session_state.get("profile_saved"):
+        return False, "Save your student profile before uploading documents."
+
+    if file_bytes is None:
+        file_bytes = doc_record.get("document_data")
+    if not file_bytes:
+        return False, "The selected file is empty or could not be read. Please choose it again."
+
+    # Pass the original bytes explicitly to the database layer.
+    doc_record["document_data"] = bytes(file_bytes)
     target_type = normalize_document_name(doc_record.get("name"))
     doc_record["name"] = target_type
 
-    # Recognition and saving are automatic. No administrator approval is required.
     current_status = str(doc_record.get("verification_status") or "").strip()
     has_recognition = bool(doc_record.get("detected_type") or doc_record.get("extracted_text") or doc_record.get("extracted_data"))
     if not current_status or "awaiting review" in current_status.lower() or "awaiting verification" in current_status.lower() or current_status.lower() in {"verification needed", "pending verification", "needs verification"}:
         doc_record["verification_status"] = "Recognized & Saved" if has_recognition else "Needs Review – Could Not Read"
 
-    replaced = False
-    updated_list = []
-    for existing in st.session_state.documents:
-        if normalize_document_name(existing.get("name")) == target_type:
-            doc_record["upload_status"] = "Replaced"
-            updated_list.append(doc_record)
-            replaced = True
-        else:
-            updated_list.append(existing)
+    replaced = any(
+        normalize_document_name(existing.get("name")) == target_type
+        for existing in st.session_state.documents
+    )
+    doc_record["upload_status"] = "Replaced" if replaced else "Uploaded"
 
-    if not replaced:
-        updated_list.append(doc_record)
-
-    if not st.session_state.get("student_id") or not st.session_state.get("profile_saved"):
-        return False, "Save your student profile before uploading documents."
-
-    saved, message, document_id = upsert_student_document(st.session_state.student_id, doc_record)
+    saved, message, document_id = upsert_student_document(
+        st.session_state.student_id, doc_record
+    )
     if not saved:
         return False, message
 
+    # Do not retain large file bytes in Streamlit session state; fetch them only on download.
+    doc_record.pop("document_data", None)
     doc_record["document_id"] = document_id
-    st.session_state.documents = updated_list
+    refreshed_documents = get_student_documents(st.session_state.student_id)
+    if refreshed_documents is not None:
+        st.session_state.documents = refreshed_documents
+    else:
+        st.session_state.documents = [
+            d for d in st.session_state.documents
+            if normalize_document_name(d.get("name")) != target_type
+        ] + [doc_record]
+    st.session_state.document_download_cache = {}
     return True, message
 
 

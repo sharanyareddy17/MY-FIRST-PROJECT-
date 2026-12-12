@@ -910,7 +910,10 @@ def upsert_student_document(student_id, doc_info):
         cursor = connection.cursor(dictionary=True)
         doc_type = doc_info.get("name") or doc_info.get("document_type") or "Other"
         extracted_json = json.dumps(doc_info.get("extracted_data") or {}, ensure_ascii=False)
-        document_data = doc_info.get("document_data")
+        raw_document_data = doc_info.get("document_data")
+        if not raw_document_data:
+            return False, "The file contents were empty. Please upload the document again.", None
+        document_data = bytes(raw_document_data)
 
         cursor.execute(
             "SELECT document_id FROM documents WHERE student_id = %s AND document_type = %s LIMIT 1",
@@ -946,8 +949,17 @@ def upsert_student_document(student_id, doc_info):
                     existing["document_id"],
                 ),
             )
+            saved_document_id = existing["document_id"]
+            cursor.execute(
+                "SELECT OCTET_LENGTH(document_data) AS file_size_bytes FROM documents WHERE document_id = %s",
+                (saved_document_id,),
+            )
+            stored = cursor.fetchone()
+            if not stored or not stored.get("file_size_bytes"):
+                connection.rollback()
+                return False, "The database saved the document details but did not store the file bytes. Please try again.", None
             connection.commit()
-            return True, "Document file and details saved successfully.", existing["document_id"]
+            return True, "Document and original file saved successfully.", saved_document_id
 
         cursor.execute(
             """
@@ -971,8 +983,17 @@ def upsert_student_document(student_id, doc_info):
                 doc_info.get("verification_notes"),
             ),
         )
+        saved_document_id = cursor.lastrowid
+        cursor.execute(
+            "SELECT OCTET_LENGTH(document_data) AS file_size_bytes FROM documents WHERE document_id = %s",
+            (saved_document_id,),
+        )
+        stored = cursor.fetchone()
+        if not stored or not stored.get("file_size_bytes"):
+            connection.rollback()
+            return False, "The database saved the document details but did not store the file bytes. Please try again.", None
         connection.commit()
-        return True, "Document file and details saved successfully.", cursor.lastrowid
+        return True, "Document and original file saved successfully.", saved_document_id
     except Error as error:
         try:
             connection.rollback()
