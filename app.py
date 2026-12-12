@@ -131,205 +131,175 @@ def _ensure_schema_extensions_cached():
     return ensure_schema_extensions()
 
 
+@st.cache_data(ttl=86400, show_spinner=False)
+def _backfill_known_deadlines_cached():
+    """Run the small scholarship deadline backfill at most once per day."""
+    return backfill_known_scholarship_deadlines()
+
+
 # --------------------------------------------------
 # 2. PROFESSIONAL PORTAL DESIGN
 # --------------------------------------------------
 
 st.markdown("""
 <style>
-
-.stApp {
-    background-color: #F7F8FA;
-    color: #263746;
+/* ScholarConnect: balanced, medium-rich colors with readable text. */
+:root {
+  --sc-blue: #3978B8;
+  --sc-purple: #7956A8;
+  --sc-teal: #27877F;
+  --sc-coral: #D65D70;
+  --sc-amber: #D99A36;
+  --sc-green: #31845C;
+  --sc-ink: #263648;
+  --sc-muted: #58697B;
+  --sc-border: #D8E0E8;
 }
+#MainMenu, footer { visibility: hidden; }
+header[data-testid="stHeader"] { background: transparent; }
+.stApp { background: #F5F7FA !important; color: var(--sc-ink) !important; }
+.stApp p, .stApp li, .stApp label, .stApp [data-testid="stMarkdownContainer"] { color: var(--sc-ink); }
 
-#MainMenu, footer {
-    visibility: hidden;
-}
-
-header[data-testid="stHeader"] {
-    background: transparent;
-}
-
+/* Navigation */
 section[data-testid="stSidebar"] {
-    background: linear-gradient(180deg, #123B63, #0B2D4D);
-    border-right: 1px solid #D9E1E8;
+  background: #E8EFF6 !important;
+  border-right: 1px solid #CCD9E6 !important;
+}
+section[data-testid="stSidebar"] * { color: #304B65 !important; }
+section[data-testid="stSidebar"] [aria-current="page"] {
+  background: #D4E4F2 !important; border-radius: 8px;
 }
 
-section[data-testid="stSidebar"] * {
-    color: white !important;
-}
-
-.main-title {
-    color: #153B68;
-    font-size: 30px;
-    font-weight: 750;
-}
-
+/* Headings and welcome banner */
+.main-title { color: #3978B8 !important; font-size: 30px; font-weight: 750; }
+.section-heading { color: #3978B8 !important; font-size: 19px; font-weight: 750;
+  padding-bottom: 8px; border-bottom: 2px solid #DCE5EE; margin-bottom: 15px; }
+.subtitle, .service-caption, .metric-label { color: var(--sc-muted) !important; font-size: 13px; }
 .portal-banner {
-    background: linear-gradient(105deg, #123B63, #245B88);
-    color: white; padding: 24px 26px; border-radius: 13px;
-    border-left: 6px solid #E6A23C; margin: 12px 0 22px 0;
+  background: linear-gradient(110deg, #3978B8 0%, #568FC2 100%) !important;
+  color: #FFFFFF !important; padding: 24px 26px; border-radius: 14px;
+  border-left: 6px solid #D99A36; margin: 12px 0 22px 0;
 }
-.portal-banner h2 { color: white; margin: 0 0 7px 0; font-size: 27px; }
-.portal-banner p { color: #E8F0F7; margin: 0; font-size: 14px; }
-.service-card {
-    background: #FFFFFF; border: 1px solid #DCE4EC; border-radius: 12px;
-    padding: 17px 16px; min-height: 125px; margin-bottom: 10px;
+.portal-banner h2, .portal-banner p { color: #FFFFFF !important; }
+.portal-banner h2 { margin: 0 0 7px 0; font-size: 27px; }
+.portal-banner p { margin: 0; font-size: 14px; }
+
+/* Cards */
+.service-card, .metric-card, .profile-card, div[data-testid="stChatMessage"] {
+  background: #FFFFFF !important; border: 1px solid var(--sc-border) !important;
+  border-radius: 12px;
 }
+.service-card { padding: 17px 16px; min-height: 125px; margin-bottom: 10px; border-top: 4px solid var(--sc-blue) !important; }
+.service-card:nth-child(4n+1) { border-top-color: var(--sc-purple) !important; }
+.service-card:nth-child(4n+2) { border-top-color: var(--sc-teal) !important; }
+.service-card:nth-child(4n+3) { border-top-color: var(--sc-coral) !important; }
+.service-card:nth-child(4n) { border-top-color: var(--sc-amber) !important; }
 .service-icon { font-size: 27px; margin-bottom: 5px; }
-.service-title { color: #173F70; font-weight: 700; font-size: 16px; }
-.service-caption { color: #64748B; font-size: 12px; margin-top: 5px; }
-.announcement { background: #FFF9ED; border: 1px solid #F1D8A8;
-    border-left: 5px solid #D99A32; border-radius: 9px; padding: 13px 16px; }
+.service-title { color: #3978B8 !important; font-weight: 750; font-size: 16px; }
+.metric-card { padding: 20px; box-shadow: 0 2px 8px rgba(40,65,90,.06); }
+.metric-value { color: #3978B8 !important; font-size: 27px; font-weight: 750; }
+.profile-card { padding: 22px; margin-bottom: 15px; }
+.announcement { background: #FFF4DF; border: 1px solid #EED39D; border-left: 5px solid #D99A36;
+  border-radius: 9px; padding: 13px 16px; color: #684B1E !important; }
+.helpdesk-context-card { background: #FFFFFF !important; border: 1px solid var(--sc-border);
+  border-left: 5px solid #3978B8; border-radius: 10px; padding: 12px 16px;
+  margin-bottom: 14px; font-size: 13px; color: var(--sc-ink) !important; }
 
-.subtitle {
-    color: #64748B;
-    font-size: 14px;
+/* Forms and buttons */
+.stTextInput label, .stSelectbox label, .stDateInput label, .stTextArea label,
+div[data-testid="stCheckbox"] label { color: #40566C !important; font-weight: 650 !important; }
+.stTextInput input, .stTextArea textarea {
+  background: #FFFFFF !important; color: #263648 !important;
+  border: 1px solid #B9C8D7 !important; border-radius: 8px !important;
+}
+.stSelectbox div[data-baseweb="select"] { background: #FFFFFF !important; border-radius: 8px; }
+.stButton button, .stFormSubmitButton button {
+  background: #3978B8 !important; color: #FFFFFF !important;
+  border-radius: 8px !important; border: 1px solid #326DA8 !important;
+  font-weight: 700 !important; min-height: 44px;
+}
+.stButton button:hover, .stFormSubmitButton button:hover { background: #2F679F !important; color: #FFFFFF !important; }
+div[data-testid="stDownloadButton"] button {
+  background: #31845C !important; color: #FFFFFF !important;
+  border: 1px solid #286F4C !important; font-weight: 750 !important; min-height: 44px !important;
+}
+div[data-testid="stDownloadButton"] button:hover { background: #286F4C !important; color: #FFFFFF !important; }
+div[data-testid="stFileUploader"] section {
+  background: #EAF2F9 !important; border: 2px dashed #6E9CC5 !important; border-radius: 10px !important;
+}
+div[data-testid="stFileUploader"] section, div[data-testid="stFileUploader"] section * { color: #344B61 !important; }
+.st-key-upload_doc_btn button, .st-key-replace_doc_btn button {
+  background: #27877F !important; color: #FFFFFF !important;
+  border: 1px solid #20756E !important; font-weight: 750 !important; min-height: 44px !important;
+}
+.st-key-upload_doc_btn button:hover, .st-key-replace_doc_btn button:hover { background: #206F69 !important; color: #FFFFFF !important; }
+
+/* Login, registration and admin selector: distinct colors without overly dark fills. */
+div[data-testid="stRadio"] div[role="radiogroup"] { gap: .6rem !important; }
+div[data-testid="stRadio"] div[role="radiogroup"] label {
+  border-radius: 10px !important; padding: .65rem .85rem !important;
+  border: 1px solid #C8D5E1 !important; background: #EAF1F7 !important;
+}
+div[data-testid="stRadio"] div[role="radiogroup"] label p { color: #263648 !important; font-weight: 750 !important; }
+div[data-testid="stRadio"] div[role="radiogroup"] label:nth-of-type(1) { background: #DCEAF7 !important; border-color: #9DBDDA !important; }
+div[data-testid="stRadio"] div[role="radiogroup"] label:nth-of-type(2) { background: #EAE2F3 !important; border-color: #BDA9D4 !important; }
+div[data-testid="stRadio"] div[role="radiogroup"] label:nth-of-type(3) { background: #DDEFEA !important; border-color: #9FCFC2 !important; }
+div[data-testid="stRadio"] div[role="radiogroup"] label:has(input:checked) {
+  outline: 2px solid #3978B8 !important; outline-offset: 1px !important;
+  box-shadow: 0 0 0 2px #FFFFFF inset !important;
 }
 
-.section-heading {
-    color: #173F70;
-    font-size: 19px;
-    font-weight: 700;
-    padding-bottom: 8px;
-    border-bottom: 2px solid #E3EBF5;
-    margin-bottom: 15px;
+/* Status pills */
+.status-pill { display:inline-block; padding:3px 10px; border-radius:14px; font-size:12px;
+  font-weight:700; margin-right:6px; line-height:1.7 !important; }
+.status-eligible { background:#DDF1E5 !important; color:#236443 !important; border:1px solid #B9DEC8; }
+.status-potential { background:#FFF0D2 !important; color:#795316 !important; border:1px solid #EED39D; }
+.status-ineligible { background:#FBE2E6 !important; color:#9E3047 !important; border:1px solid #EDBAC4; }
+.status-pending { background:#DCEAF7 !important; color:#285F91 !important; border:1px solid #B9D2E8; }
+div[data-testid="stProgressBar"] { background:#DCE5EE !important; border-radius:999px !important; }
+div[data-testid="stProgressBar"] > div > div { background:#3978B8 !important; border-radius:999px !important; }
+div[data-testid="stAlert"] { border-radius:9px; }
+.portal-footer { color:#657789 !important; text-align:center; font-size:12px; padding:25px; }
+
+/* Honor device dark mode with a true charcoal canvas and readable light text. */
+@media (prefers-color-scheme: dark) {
+  .stApp { background:#202833 !important; color:#EDF2F7 !important; }
+  .stApp p, .stApp li, .stApp [data-testid="stMarkdownContainer"] { color:#E1E8F0; }
+  section[data-testid="stSidebar"] { background:#293747 !important; border-color:#3B4B5D !important; }
+  section[data-testid="stSidebar"] * { color:#E8EFF7 !important; }
+  .service-card, .metric-card, .profile-card, div[data-testid="stChatMessage"], .helpdesk-context-card {
+    background:#2B3745 !important; border-color:#465568 !important; color:#EDF2F7 !important;
+  }
+  .service-title, .main-title, .section-heading, .metric-value { color:#8DBBE3 !important; }
+  .service-caption, .subtitle, .metric-label, .portal-footer { color:#C0CCD8 !important; }
+  .stTextInput label, .stSelectbox label, .stDateInput label, .stTextArea label,
+  div[data-testid="stCheckbox"] label { color:#E1E8F0 !important; }
+  .stTextInput input, .stTextArea textarea, .stSelectbox div[data-baseweb="select"] {
+    background:#303D4B !important; color:#FFFFFF !important; border-color:#607286 !important;
+  }
+  div[data-testid="stFileUploader"] section { background:#303D4B !important; border-color:#7FA9D0 !important; }
+  div[data-testid="stFileUploader"] section, div[data-testid="stFileUploader"] section * { color:#F0F4F8 !important; }
+  div[data-testid="stRadio"] div[role="radiogroup"] label p { color:#243447 !important; }
+  .status-eligible { background:#244C3A !important; color:#D9F3E3 !important; }
+  .status-potential { background:#5A4522 !important; color:#FFF0C8 !important; }
+  .status-ineligible { background:#5B2D39 !important; color:#FFE1E7 !important; }
+  .status-pending { background:#294A68 !important; color:#E0F0FF !important; }
 }
-
-.metric-card {
-    background: white;
-    padding: 20px;
-    border-radius: 12px;
-    border: 1px solid #E1E8F0;
-    box-shadow: 0 2px 8px rgba(20,50,90,0.05);
-}
-
-.metric-label {
-    color: #64748B;
-    font-size: 13px;
-}
-
-.metric-value {
-    color: #173F70;
-    font-size: 27px;
-    font-weight: 750;
-}
-
-.profile-card {
-    background: white;
-    padding: 22px;
-    border-radius: 13px;
-    border: 1px solid #E1E8F0;
-    margin-bottom: 15px;
-}
-
-.stTextInput label,
-.stSelectbox label,
-.stDateInput label,
-.stTextArea label {
-    color: #263F60 !important;
-    font-weight: 600 !important;
-}
-
-.stTextInput input,
-.stTextArea textarea {
-    background-color: white !important;
-    color: #172B4D !important;
-    border: 1px solid #CCD8E6 !important;
-    border-radius: 7px !important;
-}
-
-.stSelectbox div[data-baseweb="select"] {
-    background-color: white;
-    border-radius: 7px;
-}
-
-.stButton button,
-.stFormSubmitButton button {
-    background: #174A82;
-    color: white !important;
-    border-radius: 7px;
-    border: none;
-    font-weight: 650;
-    padding: 9px 22px;
-}
-
-.stButton button:hover,
-.stFormSubmitButton button:hover {
-    background: #0D315D;
-    color: white !important;
-}
-
-div[data-testid="stProgressBar"] > div > div {
-    background-color: #2475C7;
-}
-
-div[data-testid="stAlert"] {
-    border-radius: 9px;
-}
-
-.portal-footer {
-    color: #718096;
-    text-align: center;
-    font-size: 12px;
-    padding: 25px;
-}
-
-.helpdesk-context-card {
-    background: #FFFFFF;
-    border: 1px solid #DCE4EC;
-    border-left: 5px solid #174A82;
-    border-radius: 10px;
-    padding: 12px 16px;
-    margin-bottom: 14px;
-    font-size: 13px;
-    color: #263746;
-}
-
-div[data-testid="stChatMessage"] {
-    background-color: #FFFFFF;
-    border: 1px solid #E1E8F0;
-    border-radius: 12px;
-    padding: 12px 16px;
-    margin-bottom: 10px;
-    box-shadow: 0 1px 4px rgba(20, 50, 90, 0.04);
-}
-
-.status-pill {
-    display: inline-block;
-    padding: 3px 10px;
-    border-radius: 14px;
-    font-size: 12px;
-    font-weight: 600;
-    margin-right: 6px;
-}
-.status-eligible { background: #E6F4EA; color: #137333; border: 1px solid #CEEAD6; }
-.status-potential { background: #FEF7E0; color: #B06000; border: 1px solid #FDE293; }
-.status-ineligible { background: #FCE8E6; color: #C5221F; border: 1px solid #FAD2CF; }
-.status-pending { background: #E8F0FE; color: #1967D2; border: 1px solid #D2E3FC; }
-
-
-/* Responsive layout for phones and small tablets */
 @media (max-width: 768px) {
-  .block-container { padding: 1rem 0.85rem 2rem 0.85rem !important; }
-  [data-testid="stHorizontalBlock"] { flex-wrap: wrap !important; gap: 0.65rem !important; }
-  [data-testid="stHorizontalBlock"] > [data-testid="column"] {
-    flex: 1 1 100% !important; width: 100% !important; min-width: 100% !important;
-  }
-  .main-title { font-size: 23px !important; }
-  .portal-banner { padding: 17px !important; }
-  .portal-banner h2 { font-size: 21px !important; }
-  .metric-card, .profile-card, .service-card { padding: 13px !important; min-height: auto !important; }
-  .metric-value { font-size: 22px !important; }
-  div[data-testid="stButton"] button, div[data-testid="stFormSubmitButton"] button {
-    min-height: 44px !important; width: 100% !important; white-space: normal !important;
-  }
-  input, textarea, [data-baseweb="select"] { font-size: 16px !important; }
-  [data-testid="stFileUploader"] section { padding: 0.75rem !important; }
-  [data-testid="stDataFrame"], [data-testid="stTable"] { overflow-x: auto !important; }
+  .block-container { padding:1rem .85rem 2rem .85rem !important; }
+  [data-testid="stHorizontalBlock"] { flex-wrap:wrap !important; gap:.65rem !important; }
+  [data-testid="stHorizontalBlock"] > [data-testid="column"] { flex:1 1 100% !important; width:100% !important; min-width:100% !important; }
+  .main-title { font-size:23px !important; }
+  .portal-banner { padding:17px !important; }
+  .portal-banner h2 { font-size:21px !important; }
+  .metric-card, .profile-card, .service-card { padding:13px !important; min-height:auto !important; }
+  .metric-value { font-size:22px !important; }
+  div[data-testid="stButton"] button, div[data-testid="stFormSubmitButton"] button,
+  div[data-testid="stDownloadButton"] button { min-height:46px !important; width:100% !important; white-space:normal !important; }
+  input, textarea, [data-baseweb="select"] { font-size:16px !important; }
+  [data-testid="stFileUploader"] section { padding:.75rem !important; }
+  [data-testid="stDataFrame"], [data-testid="stTable"] { overflow-x:auto !important; }
 }
-
 </style>
 """, unsafe_allow_html=True)
 
@@ -719,7 +689,7 @@ def _persist_student_login(cookie_manager, account_id):
 
 if "db_initialized" not in st.session_state:
     schema_ok, schema_message = _ensure_schema_extensions_cached()
-    deadline_ok, deadline_message = backfill_known_scholarship_deadlines()
+    deadline_ok, deadline_message = _backfill_known_deadlines_cached()
     _load_scholarships_cached.clear()
     st.session_state.db_initialized = True
     st.session_state.schema_message = schema_message
@@ -810,7 +780,7 @@ if not st.session_state.get("user_role"):
     st.markdown(
         "<div style='text-align:center;padding:25px 0 8px 0;'>"
         "<div style='font-size:48px;'>🎓</div>"
-        "<h1 style='color:#153B68;margin-bottom:4px;'>ScholarConnect</h1>"
+        "<h1 style='color:#477FAE;margin-bottom:4px;'>ScholarConnect</h1>"
         "<p style='color:#64748B;'>Scholarship Assistance Portal</p></div>",
         unsafe_allow_html=True,
     )
