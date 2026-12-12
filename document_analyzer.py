@@ -13,18 +13,6 @@ from pathlib import Path
 from PIL import Image, ImageOps, ImageEnhance, ImageFilter
 from pypdf import PdfReader
 
-try:
-    import cv2
-    import numpy as np
-except ImportError:
-    cv2 = None
-    np = None
-
-try:
-    import pytesseract
-except ImportError:
-    pytesseract = None
-
 
 SUPPORTED_DOCUMENT_TYPES = [
     "Aadhaar Card",
@@ -150,7 +138,7 @@ def extract_text_from_document(file_bytes, filename):
             if combined:
                 return combined, "PDF Text Extraction (pypdf)", True
 
-            return "", "Scanned PDF — OCR support required", False
+            return "", "Scanned PDF â€” OCR support required", False
 
         except Exception as exc:
             return "", f"PDF extraction error: {exc}", False
@@ -158,10 +146,12 @@ def extract_text_from_document(file_bytes, filename):
     if ext in {".png", ".jpg", ".jpeg"}:
         tesseract_cmd = _find_tesseract_executable()
 
-        if pytesseract is None or not tesseract_cmd:
+        if not tesseract_cmd:
             return "", "Image OCR unavailable (Tesseract not installed)", False
 
         try:
+            # Import OCR engine only when an image actually needs OCR.
+            import pytesseract
             pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
 
             # Open image and correct its orientation.
@@ -290,7 +280,7 @@ def extract_document_fields(extracted_text, doc_type):
 
     # Annual income extraction
     income_match = re.search(
-        r"(?:annual\s*(?:family\s*)?income|income)\s*[:\-]?\s*(?:rs\.?|inr|₹)?\s*([\d,]{4,10})",
+        r"(?:annual\s*(?:family\s*)?income|income)\s*[:\-]?\s*(?:rs\.?|inr|â‚¹)?\s*([\d,]{4,10})",
         text,
         re.IGNORECASE,
     )
@@ -396,7 +386,7 @@ def compare_document_with_profile(doc_record, student_profile=None):
         prof_inc = _safe_float(profile.get("family_income") or profile.get("annual_income"))
         if doc_inc is not None and prof_inc is not None and abs(doc_inc - prof_inc) > 1000:
             mismatches.append(
-                f"Income mismatch: Saved profile shows ₹{int(prof_inc):,}, while document shows ₹{int(doc_inc):,}."
+                f"Income mismatch: Saved profile shows â‚¹{int(prof_inc):,}, while document shows â‚¹{int(doc_inc):,}."
             )
 
     if "detected_category" in extracted:
@@ -473,7 +463,7 @@ def combine_profile_with_documents(student_profile, documents):
             prof_inc = str(profile.get("family_income") or profile.get("annual_income") or "").replace(",", "").strip()
             confirmations.append({
                 "field": "family_income",
-                "label": "Annual Family Income (₹)",
+                "label": "Annual Family Income (â‚¹)",
                 "extracted_value": doc_inc,
                 "source_document": doc_name,
                 "profile_value": prof_inc or "Not set",
@@ -579,29 +569,29 @@ def analyze_uploaded_document(
         if not m.startswith("Document type mismatch:")
     ]
 
-    # Determine honest verification status — NEVER mark as officially Verified on upload
+    # Determine honest verification status â€” NEVER mark as officially Verified on upload
     notes = [f"Extraction method: {method}."]
 
     if not ocr_available and not extracted_text:
         if "ocr unavailable" in method.lower():
-            verification_status = "Submitted – Awaiting Verification"
+            verification_status = "Submitted â€“ Awaiting Verification"
             notes.append(
                 "Automated OCR is unavailable in this environment. "
                 "Document is stored securely and awaits manual administrator verification."
             )
         else:
-            verification_status = "Needs Review – Could Not Read"
+            verification_status = "Needs Review â€“ Could Not Read"
             notes.append(
                 "No readable text could be extracted from this file (scanned/image PDF or unclear scan). "
                 "Please upload a clearer document or await manual review."
             )
     elif len(extracted_text.strip()) < 20:
-        verification_status = "Needs Review – Could Not Read"
+        verification_status = "Needs Review â€“ Could Not Read"
         notes.append(
             "Very little readable text was detected. Please upload a clearer scan/photo, or wait for manual review."
         )
     elif is_expired:
-        verification_status = "Needs Review – Expired Document"
+        verification_status = "Needs Review â€“ Expired Document"
         notes.append(
             "Detected year on this certificate appears outdated/expired. Please upload a current valid certificate."
         )
@@ -615,7 +605,7 @@ def analyze_uploaded_document(
         verification_status = "Information Mismatch"
         notes.extend(profile_mismatches)
     else:
-        verification_status = "Recognized – Awaiting Review"
+        verification_status = "Recognized â€“ Awaiting Review"
         notes.append(
             "Document type and text were recognized, but official authenticity "
             "still requires verification by an authorized administrator."

@@ -11,6 +11,7 @@ import json
 import os
 from datetime import datetime
 import requests
+from functools import lru_cache
 
 
 OFFICIAL_DISCOVERY_SOURCES = [
@@ -93,7 +94,7 @@ VERIFIED_ALL_INDIA_SCHOLARSHIPS = [
             "Central merit-cum-means scholarship for regular UG/PG students who scored above the "
             "80th percentile in Class XII from a recognized board."
         ),
-        "benefits": "₹12,000/year for first 3 years of graduation; ₹20,000/year for PG & 4th/5th year of technical/integrated courses (DBT).",
+        "benefits": "â‚¹12,000/year for first 3 years of graduation; â‚¹20,000/year for PG & 4th/5th year of technical/integrated courses (DBT).",
         "official_link": "https://scholarships.gov.in",
         "other_conditions": "Requires Class XII score above 80th percentile of respective board and regular full-time course enrollment.",
         "is_verified": 1,
@@ -123,7 +124,7 @@ VERIFIED_ALL_INDIA_SCHOLARSHIPS = [
             "Technical education scholarship supporting girl students admitted to 1st year "
             "(or 2nd year lateral entry) of Degree/Diploma programs in AICTE-approved institutions."
         ),
-        "benefits": "₹50,000 per annum via DBT (up to 4 years for degree / 3 years for diploma) for tuition, books, equipment, and laptop.",
+        "benefits": "â‚¹50,000 per annum via DBT (up to 4 years for degree / 3 years for diploma) for tuition, books, equipment, and laptop.",
         "official_link": "https://scholarships.gov.in",
         "other_conditions": "Female student in 1st year (or 2nd year lateral entry) at AICTE-approved institution; max 2 girl children per family.",
         "is_verified": 1,
@@ -153,7 +154,7 @@ VERIFIED_ALL_INDIA_SCHOLARSHIPS = [
             "Technical education support for specially-abled students (>= 40% disability) admitted to "
             "1st year or 2nd year lateral entry in AICTE-approved Degree/Diploma institutions."
         ),
-        "benefits": "₹50,000 per annum via DBT towards tuition fees, books, stationery, and assistive learning devices.",
+        "benefits": "â‚¹50,000 per annum via DBT towards tuition fees, books, stationery, and assistive learning devices.",
         "official_link": "https://scholarships.gov.in",
         "other_conditions": "Requires minimum 40% certified disability (Disability Certificate / UDID) and admission to AICTE-approved technical institution.",
         "is_verified": 1,
@@ -430,7 +431,7 @@ VERIFIED_ALL_INDIA_SCHOLARSHIPS = [
         "deadline": None,
         "description": (
             "Merit-cum-means national scholarship for 1st-year full-time undergraduate students across any stream "
-            "who scored at least 60% in Class XII (preference to family income < ₹2.5L)."
+            "who scored at least 60% in Class XII (preference to family income < â‚¹2.5L)."
         ),
         "benefits": "Financial grant across the undergraduate degree program (subject to aptitude test & selection).",
         "official_link": "https://scholarships.reliancefoundation.org",
@@ -460,11 +461,11 @@ VERIFIED_ALL_INDIA_SCHOLARSHIPS = [
         "deadline": None,
         "description": (
             "Need-cum-merit scholarship supporting students facing personal or financial crisis with at least 55% "
-            "in the previous qualifying exam and annual family income up to ₹2.5 lakh."
+            "in the previous qualifying exam and annual family income up to â‚¹2.5 lakh."
         ),
         "benefits": "Financial assistance towards tuition/academic fees for UG, PG, and professional courses.",
         "official_link": "https://www.parivartanecss.com",
-        "other_conditions": "Requires >= 55% marks in previous exam and proof of family income <= ₹2.5 lakh (crisis documentation if applicable).",
+        "other_conditions": "Requires >= 55% marks in previous exam and proof of family income <= â‚¹2.5 lakh (crisis documentation if applicable).",
         "is_verified": 1,
         "required_docs": ["Aadhaar Card", "Income Certificate", "Previous Marksheet", "Bonafide Certificate", "Tuition Fee Receipt", "Bank Passbook"],
     },
@@ -498,6 +499,12 @@ def _fetch_optional_json_feed():
         return [], f"Feed fetch fallback ({exc})."
 
 
+@lru_cache(maxsize=1)
+def _official_registry_snapshot():
+    """Build a stable copy of the bundled official registry once per process."""
+    return tuple(dict(item) for item in VERIFIED_ALL_INDIA_SCHOLARSHIPS)
+
+
 def discover_all_india_scholarships(check_live_portals=False):
     """Collect verified All-India scholarship records and discovery source statuses.
 
@@ -527,7 +534,7 @@ def discover_all_india_scholarships(check_live_portals=False):
             "last_synced_at": synced_at,
         })
 
-    catalogue = [dict(item) for item in VERIFIED_ALL_INDIA_SCHOLARSHIPS]
+    catalogue = [dict(item) for item in _official_registry_snapshot()]
 
     feed_records, feed_note = _fetch_optional_json_feed()
     if feed_records:

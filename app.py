@@ -1,17 +1,14 @@
 import os
 import re
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 import streamlit as st
 import mysql.connector
 from mysql.connector import Error
-import pytesseract
-
-pytesseract.pytesseract.tesseract_cmd = (
-    r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-)
-
 # These modules must be in the same folder as app.py
 from database import (
     ensure_schema_extensions,
+    backfill_known_scholarship_deadlines,
     authenticate_student_account,
     create_student_account,
     link_student_account_to_profile,
@@ -27,6 +24,10 @@ from database import (
     get_student_by_email,
     get_student_by_id,
     get_student_documents,
+    get_not_interested_scholarship_ids,
+    save_not_interested_scholarship,
+    clear_not_interested_scholarship,
+    get_document_file,
     get_student_matches_admin,
     get_unlinked_student_accounts_admin,
     admin_link_student_account,
@@ -67,6 +68,61 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded"
 )
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _load_scholarships_cached():
+    """Reuse scholarship rows across Streamlit reruns for five minutes."""
+    return get_all_scholarships()
+
+
+def _parse_scholarship_deadline(value):
+    """Convert a stored scholarship deadline to a date; unknown formats stay unknown."""
+    if value in (None, ""):
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    raw = str(value).strip()
+    for fmt in (
+        "%Y-%m-%d",
+        "%Y-%m-%d %H:%M:%S",
+        "%d-%m-%Y",
+        "%d/%m/%Y",
+        "%d %b %Y",
+        "%d %B %Y",
+        "%b %d, %Y",
+        "%B %d, %Y",
+    ):
+        try:
+            return datetime.strptime(raw, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _format_scholarship_amount(value):
+    """Display the stored amount without inventing a value when it is missing."""
+    if value in (None, ""):
+        return "Not specified / varies by scheme"
+    try:
+        amount = float(str(value).replace(",", "").replace("₹", "").strip())
+        return f"₹{amount:,.0f}" if amount.is_integer() else f"₹{amount:,.2f}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _load_scholarship_documents_map_cached():
+    """Reuse scholarship document requirements across Streamlit reruns."""
+    return get_scholarship_documents_map()
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _ensure_schema_extensions_cached():
+    """Run additive schema checks once per day per server process, not per student rerun."""
+    return ensure_schema_extensions()
 
 
 # --------------------------------------------------
@@ -303,6 +359,7 @@ def _load_student_session(account):
     st.session_state.account_id = account.get("account_id")
     st.session_state.auth_email = account["email"]
     st.session_state.profile_edit_mode = False
+    st.session_state.document_download_cache = {}
 
     resolved_id = account.get("student_id")
     profile = get_student_by_id(resolved_id) if resolved_id else {}
@@ -356,11 +413,26 @@ def _refresh_student_state_from_db():
         st.session_state.applications = get_student_applications(student_id) or []
 
 
+def _get_document_download_bytes(doc):
+    """Load a stored file only on document pages; cache it in this user's session."""
+    existing = doc.get("document_data")
+    if existing:
+        return existing
+    document_id = doc.get("document_id")
+    student_id = st.session_state.get("student_id")
+    if not document_id or not student_id:
+        return None
+    cache = st.session_state.setdefault("document_download_cache", {})
+    if document_id not in cache:
+        cache[document_id] = get_document_file(document_id, student_id)
+    return cache.get(document_id)
+
+
 def _logout():
     for key in (
         "user_role", "account_id", "auth_email", "student_id", "student_profile",
         "profile_saved", "documents", "applications", "main_menu", "pending_menu",
-        "finder_triggered", "profile_edit_mode", "matching_scholarships",
+        "finder_triggered", "profile_edit_mode", "matching_scholarships", "document_download_cache",
     ):
         st.session_state.pop(key, None)
     st.rerun()
@@ -551,11 +623,12 @@ def _render_student_status_panel(status_summary):
 # --------------------------------------------------
 
 if "db_initialized" not in st.session_state:
-    schema_ok, schema_message = ensure_schema_extensions()
-    if schema_ok:
-        sync_discovered_scholarships(check_live_portals=False)
+    schema_ok, schema_message = _ensure_schema_extensions_cached()
+    deadline_ok, deadline_message = backfill_known_scholarship_deadlines()
+    _load_scholarships_cached.clear()
     st.session_state.db_initialized = True
     st.session_state.schema_message = schema_message
+    st.session_state.deadline_message = deadline_message
 
 if "finder_triggered" not in st.session_state:
     st.session_state.finder_triggered = False
@@ -571,6 +644,9 @@ if "profile_saved" not in st.session_state:
 
 if "documents" not in st.session_state:
     st.session_state.documents = []
+
+if "document_download_cache" not in st.session_state:
+    st.session_state.document_download_cache = {}
 
 if "applications" not in st.session_state:
     st.session_state.applications = []
@@ -724,8 +800,6 @@ def go_to_page(page):
         st.session_state["pending_menu"] = page
 
 
-_refresh_student_state_from_db()
-
 with st.sidebar:
 
     st.markdown("""
@@ -783,9 +857,9 @@ if menu == "Home":
     </div>
     """, unsafe_allow_html=True)
 
-    home_scholarships_df = get_all_scholarships()
+    home_scholarships_df = _load_scholarships_cached()
     total_sch_count = len(home_scholarships_df) if home_scholarships_df is not None else 0
-    sch_docs_map = get_scholarship_documents_map()
+    sch_docs_map = _load_scholarship_documents_map_cached()
     if profile and total_sch_count > 0:
         home_grouped = evaluate_scholarships_for_student(
             profile,
@@ -920,7 +994,7 @@ elif menu == "AI Help Desk":
         "uploaded documents, tracked applications, and scholarship database records. No external generative AI API is connected."
     )
 
-    scholarships_df = get_all_scholarships()
+    scholarships_df = _load_scholarships_cached()
     scholarship_count = len(scholarships_df) if scholarships_df is not None else 0
     profile = st.session_state.student_profile
     profile_status = "Saved" if profile else "Not saved yet"
@@ -957,8 +1031,7 @@ elif menu == "AI Help Desk":
 
     for message in st.session_state.helpdesk_messages:
         role = message.get("role", "assistant")
-        avatar = "🎓" if role == "assistant" else "👤"
-        with st.chat_message(role, avatar=avatar):
+        with st.chat_message(role):
             st.markdown(message.get("content", ""))
 
     typed_prompt = st.chat_input("Type your scholarship question here...")
@@ -1001,13 +1074,13 @@ elif menu == "My Profile":
     st.write("")
 
     saved = st.session_state.student_profile or {}
-    profile_sch_df = get_all_scholarships()
+    profile_sch_df = _load_scholarships_cached()
     profile_grouped = (
         evaluate_scholarships_for_student(
             saved,
             profile_sch_df,
             uploaded_documents=st.session_state.documents,
-            scholarship_docs_map=get_scholarship_documents_map(),
+            scholarship_docs_map=_load_scholarship_documents_map_cached(),
         )
         if saved and profile_sch_df is not None and not profile_sch_df.empty
         else None
@@ -1508,7 +1581,7 @@ elif menu == "Document Upload":
                     with c2:
                         # Download the original file from TiDB. Older uploads may only have
                         # a local path, so try that path as a backward-compatible fallback.
-                        download_data = doc.get("document_data")
+                        download_data = _get_document_download_bytes(doc)
                         if not download_data:
                             old_path = doc.get("file_path")
                             if old_path and os.path.isfile(old_path):
@@ -1612,8 +1685,8 @@ elif menu == "Scholarship Finder":
     if not student:
         st.warning("Please complete and save (or load) your student profile in **My Profile** first.")
     else:
-        scholarships_df = get_all_scholarships()
-        sch_docs_map = get_scholarship_documents_map()
+        scholarships_df = _load_scholarships_cached()
+        sch_docs_map = _load_scholarship_documents_map_cached()
 
         if scholarships_df is None:
             st.error("Could not connect to the scholarship database. Please check your database connection.")
@@ -1643,10 +1716,12 @@ elif menu == "Scholarship Finder":
                     with st.spinner("Checking official portals and syncing verified All-India catalogue..."):
                         ok_sync, msg_sync, _ = sync_discovered_scholarships(check_live_portals=True)
                     if ok_sync:
+                        _load_scholarships_cached.clear()
+                        _load_scholarship_documents_map_cached.clear()
                         st.success(msg_sync)
                         st.session_state.finder_triggered = True
-                        scholarships_df = get_all_scholarships()
-                        sch_docs_map = get_scholarship_documents_map()
+                        scholarships_df = _load_scholarships_cached()
+                        sch_docs_map = _load_scholarship_documents_map_cached()
                     else:
                         st.error(msg_sync)
 
@@ -1676,6 +1751,8 @@ elif menu == "Scholarship Finder":
                 if st.session_state.get("student_id"):
                     upsert_scholarship_matches(st.session_state.student_id, grouped_all["all"])
 
+                # Not Interested affects My Applications only; every scholarship
+                # remains visible here in Scholarship Finder.
                 eligible_list = filter_evaluations(grouped_all["eligible"], selected_filters)
                 needs_info_list = filter_evaluations(grouped_all["needs_more_information"], selected_filters)
                 not_eligible_list = filter_evaluations(grouped_all["not_eligible"], selected_filters)
@@ -1706,14 +1783,24 @@ elif menu == "Scholarship Finder":
                     sch = item["scholarship"]
                     details = format_scholarship_details(sch)
                     sid = sch.get("scholarship_id", key_prefix)
+                    deadline_date = _parse_scholarship_deadline(sch.get("deadline"))
+                    india_today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+                    is_expired = deadline_date is not None and deadline_date < india_today
+                    deadline_display = (
+                        deadline_date.strftime("%d %B %Y")
+                        if deadline_date is not None
+                        else details["deadline"]
+                    )
 
                     with st.container(border=True):
-                        st.markdown(
+                        status_badges = (
                             f'<span class="status-pill {badge_class}">{badge_label}</span>'
                             f'<span class="status-pill status-pending">Document Readiness: {item["readiness_percent"]:.0f}%</span>'
-                            f'<span class="status-pill status-pending">{details["source_type"]}</span>',
-                            unsafe_allow_html=True,
+                            f'<span class="status-pill status-pending">{details["source_type"]}</span>'
                         )
+                        if is_expired:
+                            status_badges += '<span class="status-pill status-ineligible">Expired</span>'
+                        st.markdown(status_badges, unsafe_allow_html=True)
                         st.subheader(f"🎓 {details['scholarship_name']}")
                         st.write(f"**Eligibility Result:** {item['category']} — {item['match_explanation']}")
 
@@ -1724,8 +1811,11 @@ elif menu == "Scholarship Finder":
                             st.write(f"**Income Criteria:** {details['income_limit']}")
                             st.write(f"**Required Academic Criteria:** {details['academic_requirements']}")
                         with d2:
+                            st.write(f"**Scholarship Amount:** {_format_scholarship_amount(sch.get('scholarship_amount'))}")
                             st.write(f"**Scholarship Benefits:** {details['benefits']}")
-                            st.write(f"**Application Deadline:** {details['deadline']}")
+                            st.write(f"**Last Date to Apply:** {deadline_display}")
+                            if is_expired:
+                                st.error("**Status: Expired** — The application deadline has passed.")
                             if details["official_link"] != "Needs verification":
                                 st.markdown(f"**Official Application Link:** [{details['official_link']}]({details['official_link']})")
                             else:
@@ -1810,7 +1900,7 @@ elif menu == "Scholarship Finder":
                                         st.error("Please choose a file first.")
 
                         # Track Application action
-                        if item["category"] in {"Eligible", "Needs More Information", "Potentially Eligible"}:
+                        if item["category"] in {"Eligible", "Needs More Information", "Potentially Eligible"} and not is_expired:
                             if st.button("📌 Track in My Applications", key=f"{key_prefix}_track_{sid}"):
                                 app_entry = {
                                     "scholarship_id": sch.get("scholarship_id"),
@@ -1827,6 +1917,10 @@ elif menu == "Scholarship Finder":
                                 if details["scholarship_name"] not in existing_names:
                                     st.session_state.applications.append(app_entry)
                                 if st.session_state.get("student_id") and sch.get("scholarship_id"):
+                                    clear_not_interested_scholarship(
+                                        st.session_state.student_id,
+                                        sch["scholarship_id"],
+                                    )
                                     upsert_application(
                                         st.session_state.student_id,
                                         sch["scholarship_id"],
@@ -1834,6 +1928,18 @@ elif menu == "Scholarship Finder":
                                         remarks=app_entry["remarks"],
                                     )
                                 st.success(f"Added '{details['scholarship_name']}' to My Applications!")
+
+                        if st.session_state.get("student_id") and sch.get("scholarship_id"):
+                            if st.button("Not Interested", key=f"{key_prefix}_not_interested_{sid}"):
+                                saved, message = save_not_interested_scholarship(
+                                    st.session_state.student_id,
+                                    sch["scholarship_id"],
+                                )
+                                if saved:
+                                    st.success("Removed from My Applications. The scholarship remains visible in Scholarship Finder.")
+                                    st.rerun()
+                                else:
+                                    st.error(message)
 
                 tab_eligible, tab_needs_info, tab_not_eligible, tab_missing, tab_docs = st.tabs([
                     f"✅ Eligible ({len(eligible_list)})",
@@ -1902,7 +2008,7 @@ elif menu == "Scholarship Finder":
                                         f"Status: **{doc.get('verification_status', 'Recognized & Saved')}**"
                                     )
                                 with download_col:
-                                    saved_bytes = doc.get("document_data")
+                                    saved_bytes = _get_document_download_bytes(doc)
                                     if saved_bytes:
                                         saved_name = doc.get("filename") or "document"
                                         saved_ext = os.path.splitext(saved_name)[1].lower()
@@ -1943,8 +2049,21 @@ elif menu == "My Applications":
 
     if st.session_state.get("student_id"):
         db_apps = get_student_applications(st.session_state.student_id)
-        if db_apps:
-            st.session_state.applications = db_apps
+        not_interested_ids = get_not_interested_scholarship_ids(st.session_state.student_id)
+
+        def _is_marked_not_interested(application):
+            if not isinstance(application, dict):
+                return False
+            scholarship_id = application.get("scholarship_id")
+            try:
+                return scholarship_id is not None and int(scholarship_id) in not_interested_ids
+            except (TypeError, ValueError):
+                return False
+
+        st.session_state.applications = [
+            application for application in (db_apps or [])
+            if not _is_marked_not_interested(application)
+        ]
 
     if st.session_state.applications:
         status_choices = ["Interested", "In Progress", "Submitted", "Under Review", "Approved", "Rejected"]
@@ -2136,9 +2255,9 @@ elif menu == "Admin Dashboard":
             student_row = students_df[students_df["student_id"] == selected_student_id].iloc[0].to_dict()
             live_eval = evaluate_scholarships_for_student(
                 student_row,
-                get_all_scholarships(),
+                _load_scholarships_cached(),
                 uploaded_documents=get_student_documents(selected_student_id),
-                scholarship_docs_map=get_scholarship_documents_map(),
+                scholarship_docs_map=_load_scholarship_documents_map_cached(),
             )
             preview_rows = [
                 {

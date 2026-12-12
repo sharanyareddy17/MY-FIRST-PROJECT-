@@ -6,6 +6,7 @@ import secrets
 from datetime import datetime
 import mysql.connector
 from mysql.connector import Error
+from mysql.connector.pooling import MySQLConnectionPool
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
@@ -18,42 +19,46 @@ load_dotenv()
 # 1. DATABASE CONNECTION
 # ---------------------------------------
 
-def get_database():
+@st.cache_resource(show_spinner=False)
+def _get_connection_pool():
+    """Create one small connection pool per Streamlit server process."""
+    db_password = os.getenv("DB_PASSWORD", "")
     try:
-        db_password = os.getenv("DB_PASSWORD", "")
-        try:
-            mysql_secrets = st.secrets.get("mysql", {})
-            db_password = mysql_secrets.get("password", db_password)
-        except Exception:
-            pass
+        mysql_secrets = st.secrets.get("mysql", {})
+        db_password = mysql_secrets.get("password", db_password)
+    except Exception:
+        pass
 
-        if not db_password:
-            raise RuntimeError(
-                "Database password is not configured. Set DB_PASSWORD as an environment variable "
-                "or add [mysql] password to Streamlit secrets."
-            )
-
-        connection = mysql.connector.connect(
-            host=os.getenv("DB_HOST"),
-            port=int(os.getenv("DB_PORT", "4000")),
-            user=os.getenv("DB_USER"),
-            password=db_password,
-            database=os.getenv("DB_NAME", "scholarship_portal"),
-            ssl_disabled=False,
-            connection_timeout=15,
+    if not db_password:
+        raise RuntimeError(
+            "Database password is not configured. Set DB_PASSWORD as an environment variable "
+            "or add [mysql] password to Streamlit secrets."
         )
-        return connection
-    except mysql.connector.Error as error:
+
+    config = {
+        "host": os.getenv("DB_HOST"),
+        "port": int(os.getenv("DB_PORT", "4000")),
+        "user": os.getenv("DB_USER"),
+        "password": db_password,
+        "database": os.getenv("DB_NAME", "scholarship_portal"),
+        "ssl_disabled": False,
+        "connection_timeout": 10,
+        "pool_name": "scholarconnect_pool",
+        "pool_size": 5,
+        "pool_reset_session": True,
+    }
+    return MySQLConnectionPool(**config)
+
+
+def get_database():
+    """Get a connection from the shared pool; close() returns it to the pool."""
+    try:
+        return _get_connection_pool().get_connection()
+    except (mysql.connector.Error, RuntimeError) as error:
         try:
             st.error(f"Database connection failed: {error}")
         except Exception:
             print(f"Database connection failed: {error}")
-        return None
-    except RuntimeError as error:
-        try:
-            st.error(str(error))
-        except Exception:
-            print(error)
         return None
 
 
@@ -146,7 +151,7 @@ def ensure_schema_extensions():
                      OR COALESCE(extracted_text, '') <> ''
                      OR COALESCE(extracted_data, '') <> ''
                 THEN 'Recognized & Saved'
-                ELSE 'Needs Review – Could Not Read'
+                ELSE 'Needs Review â€“ Could Not Read'
             END
             WHERE LOWER(TRIM(COALESCE(verification_status, ''))) IN
                 ('verification needed', 'pending verification', 'needs verification', 'analyzed - pending verification')
@@ -160,7 +165,7 @@ def ensure_schema_extensions():
                      OR COALESCE(extracted_text, '') <> ''
                      OR COALESCE(extracted_data, '') <> ''
                 THEN 'Recognized & Saved'
-                ELSE 'Needs Review – Could Not Read'
+                ELSE 'Needs Review â€“ Could Not Read'
             END
             WHERE LOWER(TRIM(COALESCE(verification_status, ''))) LIKE '%awaiting review%'
                OR LOWER(TRIM(COALESCE(verification_status, ''))) LIKE '%awaiting verification%'
@@ -221,6 +226,24 @@ def ensure_schema_extensions():
                 last_synced_at VARCHAR(40) DEFAULT NULL,
                 PRIMARY KEY (source_id),
                 UNIQUE KEY uq_source_name (source_name)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+            """
+        )
+
+        # Student-specific hidden scholarship preferences. This does not modify applications.
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS student_not_interested_scholarships (
+                preference_id INT NOT NULL AUTO_INCREMENT,
+                student_id INT NOT NULL,
+                scholarship_id INT NOT NULL,
+                created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (preference_id),
+                UNIQUE KEY uq_student_not_interested (student_id, scholarship_id),
+                CONSTRAINT fk_not_interested_student FOREIGN KEY (student_id)
+                    REFERENCES students (student_id) ON DELETE CASCADE,
+                CONSTRAINT fk_not_interested_scholarship FOREIGN KEY (scholarship_id)
+                    REFERENCES scholarships (scholarship_id) ON DELETE CASCADE
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
             """
         )
@@ -930,7 +953,7 @@ def upsert_student_document(student_id, doc_info):
 
 
 def get_student_documents(student_id):
-    """Fetch only the signed-in student's documents, including stored original file bytes."""
+    """Fetch document metadata only; do not transfer original file BLOBs on page reruns."""
     if not student_id:
         return []
     connection = get_database()
@@ -941,7 +964,14 @@ def get_student_documents(student_id):
     try:
         cursor = connection.cursor(dictionary=True)
         cursor.execute(
-            "SELECT * FROM documents WHERE student_id = %s ORDER BY uploaded_at DESC, document_id DESC",
+            """
+            SELECT document_id, document_type, file_name, file_path, upload_status,
+                   detected_type, extracted_text, extracted_data, verification_status,
+                   verification_notes, uploaded_at
+            FROM documents
+            WHERE student_id = %s
+            ORDER BY uploaded_at DESC, document_id DESC
+            """,
             (student_id,),
         )
         rows = cursor.fetchall()
@@ -958,7 +988,6 @@ def get_student_documents(student_id):
                 "name": row.get("document_type"),
                 "filename": row.get("file_name"),
                 "file_path": row.get("file_path"),
-                "document_data": row.get("document_data"),
                 "upload_status": row.get("upload_status"),
                 "detected_type": row.get("detected_type") or row.get("document_type"),
                 "extracted_text": row.get("extracted_text") or "",
@@ -968,8 +997,34 @@ def get_student_documents(student_id):
                 "uploaded_at": str(row.get("uploaded_at") or ""),
             })
         return results
-    except Error:
+    except Error as error:
+        print(f"Error fetching student document metadata: {error}")
         return []
+    finally:
+        if cursor is not None:
+            cursor.close()
+        connection.close()
+
+
+def get_document_file(document_id, student_id):
+    """Fetch one original document only for its owning student, when download is requested."""
+    if not document_id or not student_id:
+        return None
+    connection = get_database()
+    if connection is None:
+        return None
+    cursor = None
+    try:
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            "SELECT document_data FROM documents WHERE document_id = %s AND student_id = %s LIMIT 1",
+            (document_id, student_id),
+        )
+        row = cursor.fetchone()
+        return bytes(row["document_data"]) if row and row.get("document_data") else None
+    except Error as error:
+        print(f"Error fetching document file: {error}")
+        return None
     finally:
         if cursor is not None:
             cursor.close()
@@ -1090,7 +1145,7 @@ VERIFIED_PUBLIC_SCHOLARSHIPS = [
         "eligible_study_year": "All",
         "eligible_semester": "All",
         "gender_requirement": "All",
-        "benefits": "₹12,000/year for first 3 years of graduation; ₹20,000/year at PG level & 4th/5th year of technical/integrated courses (via DBT).",
+        "benefits": "â‚¹12,000/year for first 3 years of graduation; â‚¹20,000/year at PG level & 4th/5th year of technical/integrated courses (via DBT).",
         "official_link": "https://scholarships.gov.in",
         "other_conditions": "Requires Class XII score above 80th percentile of respective board and regular (non-distance) course enrollment. Verify current academic cycle deadline on NSP.",
         "is_verified": 1,
@@ -1112,7 +1167,7 @@ VERIFIED_PUBLIC_SCHOLARSHIPS = [
         "minimum_percentage": None,
         "maximum_family_income": 800000.0,
         "scholarship_amount": 50000.0,
-        "deadline": None,
+        "deadline": "2026-12-31",
         "description": (
             "Technical education scholarship supporting meritorious girl students admitted to 1st year "
             "(or 2nd year lateral entry) of Degree or Diploma programs in AICTE-approved institutions."
@@ -1121,7 +1176,7 @@ VERIFIED_PUBLIC_SCHOLARSHIPS = [
         "eligible_study_year": "1st Year",
         "eligible_semester": "All",
         "gender_requirement": "Female",
-        "benefits": "₹50,000 per annum via DBT (up to 4 years for degree / 3 years for diploma) for tuition fees, books, equipment, and laptop/software.",
+        "benefits": "â‚¹50,000 per annum via DBT (up to 4 years for degree / 3 years for diploma) for tuition fees, books, equipment, and laptop/software.",
         "official_link": "https://scholarships.gov.in",
         "other_conditions": "Only female students admitted to 1st year (or 2nd year via lateral entry) in AICTE-approved institutions; maximum 2 girl children per family. Verify cycle deadline on NSP/AICTE.",
         "is_verified": 1,
@@ -1154,7 +1209,7 @@ VERIFIED_PUBLIC_SCHOLARSHIPS = [
         "eligible_study_year": "1st Year",
         "eligible_semester": "All",
         "gender_requirement": "All",
-        "benefits": "₹50,000 per annum via DBT towards tuition fees, books, stationery, and assistive learning support.",
+        "benefits": "â‚¹50,000 per annum via DBT towards tuition fees, books, stationery, and assistive learning support.",
         "official_link": "https://scholarships.gov.in",
         "other_conditions": "Requires valid Disability Certificate (>= 40% disability) / UDID card and admission through Centralized Admission Process in an AICTE-approved institution.",
         "is_verified": 1,
@@ -1311,7 +1366,7 @@ def sync_discovered_scholarships(check_live_portals=False):
             if item.get("minimum_percentage") is not None:
                 rules.append(("percentage", ">=", str(item["minimum_percentage"]), 1, f"Minimum Percentage {item['minimum_percentage']}%"))
             if item.get("maximum_family_income") is not None:
-                rules.append(("annual_income", "<=", str(item["maximum_family_income"]), 1, f"Max Annual Family Income ₹{item['maximum_family_income']}"))
+                rules.append(("annual_income", "<=", str(item["maximum_family_income"]), 1, f"Max Annual Family Income â‚¹{item['maximum_family_income']}"))
             if item.get("state") and str(item["state"]).lower() != "all":
                 rules.append(("state", "in", str(item["state"]), 1, f"State/Domicile: {item['state']}"))
             if item.get("category") and str(item["category"]).lower() != "all":
@@ -1539,6 +1594,37 @@ def get_student_matches_admin(student_id=None):
         connection.close()
 
 
+
+def backfill_known_scholarship_deadlines():
+    """Fill confirmed 2026-27 deadlines only where the database currently has no date."""
+    connection = get_database()
+    if connection is None:
+        return False, "Database unavailable."
+
+    cursor = None
+    try:
+        cursor = connection.cursor()
+        cursor.execute(
+            """
+            UPDATE scholarships
+            SET deadline = %s
+            WHERE scholarship_name LIKE %s
+              AND (deadline IS NULL OR TRIM(CAST(deadline AS CHAR)) = '')
+            """,
+            ("2026-12-31", "%AICTE Pragati Scholarship Scheme for Girl Students%"),
+        )
+        updated = cursor.rowcount
+        connection.commit()
+        return True, f"Filled the verified AICTE Pragati deadline for {updated} record(s)."
+    except Error as error:
+        connection.rollback()
+        return False, f"Could not update scholarship deadline: {error}"
+    finally:
+        if cursor is not None:
+            cursor.close()
+        connection.close()
+
+
 def seed_verified_scholarships_if_empty():
     """Populate verified official public scholarships only when the scholarships table is empty."""
     connection = get_database()
@@ -1618,6 +1704,83 @@ def upsert_scholarship_matches(student_id, evaluations):
         connection.commit()
         return True
     except Error:
+        return False
+    finally:
+        if cursor is not None:
+            cursor.close()
+        connection.close()
+
+
+def get_not_interested_scholarship_ids(student_id):
+    """Return scholarship IDs the student marked Not Interested for My Applications."""
+    if not student_id:
+        return set()
+    connection = get_database()
+    if connection is None:
+        return set()
+    cursor = None
+    try:
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            "SELECT scholarship_id FROM student_not_interested_scholarships WHERE student_id = %s",
+            (student_id,),
+        )
+        return {int(row["scholarship_id"]) for row in cursor.fetchall()}
+    except Error:
+        return set()
+    finally:
+        if cursor is not None:
+            cursor.close()
+        connection.close()
+
+
+def save_not_interested_scholarship(student_id, scholarship_id):
+    """Mark a scholarship Not Interested for this student's application tracking list."""
+    if not student_id or not scholarship_id:
+        return False, "Missing student or scholarship ID."
+    connection = get_database()
+    if connection is None:
+        return False, "Database unavailable."
+    cursor = None
+    try:
+        cursor = connection.cursor()
+        cursor.execute(
+            """
+            INSERT INTO student_not_interested_scholarships (student_id, scholarship_id)
+            VALUES (%s, %s)
+            ON DUPLICATE KEY UPDATE created_at = CURRENT_TIMESTAMP
+            """,
+            (student_id, scholarship_id),
+        )
+        connection.commit()
+        return True, "Scholarship hidden from your Scholarship Finder."
+    except Error as error:
+        connection.rollback()
+        return False, f"Could not update preference: {error}"
+    finally:
+        if cursor is not None:
+            cursor.close()
+        connection.close()
+
+
+def clear_not_interested_scholarship(student_id, scholarship_id):
+    """Clear a student's Not Interested choice when they track the scholarship again."""
+    if not student_id or not scholarship_id:
+        return False
+    connection = get_database()
+    if connection is None:
+        return False
+    cursor = None
+    try:
+        cursor = connection.cursor()
+        cursor.execute(
+            "DELETE FROM student_not_interested_scholarships WHERE student_id = %s AND scholarship_id = %s",
+            (student_id, scholarship_id),
+        )
+        connection.commit()
+        return True
+    except Error:
+        connection.rollback()
         return False
     finally:
         if cursor is not None:
