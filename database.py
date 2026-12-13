@@ -55,15 +55,35 @@ def _get_connection_pool():
         "connection_timeout": 10,
         "pool_name": "scholarconnect_pool",
         "pool_size": 5,
-        "pool_reset_session": True,
+        "pool_reset_session": False,  # a full reset costs extra round trips on every call
     }
     return MySQLConnectionPool(**config)
+
+
+class _PooledConnection:
+    """Pooled connection that only rolls back when a transaction is still open."""
+
+    def __init__(self, connection):
+        self._connection = connection
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+    def close(self):
+        try:
+            # End read transactions so the next user of this connection sees fresh data.
+            if self._connection.in_transaction:
+                self._connection.rollback()
+        except mysql.connector.Error as error:
+            print(f"Error while releasing database connection: {error}", flush=True)
+        finally:
+            self._connection.close()
 
 
 def get_database():
     """Get a connection from the shared pool; close() returns it to the pool."""
     try:
-        return _get_connection_pool().get_connection()
+        return _PooledConnection(_get_connection_pool().get_connection())
     except (mysql.connector.Error, RuntimeError) as error:
         try:
             st.error(f"Database connection failed: {error}")
