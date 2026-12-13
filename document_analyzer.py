@@ -196,6 +196,13 @@ def extract_text_from_document(file_bytes, filename):
                     )
                     results.append(text.strip())
 
+                    # Stop early when this pass already read plenty of text.
+                    if sum(char.isalnum() for char in text) >= 200:
+                        break
+                else:
+                    continue
+                break
+
             best_text = max(
                 results,
                 key=lambda value: sum(char.isalnum() for char in value)

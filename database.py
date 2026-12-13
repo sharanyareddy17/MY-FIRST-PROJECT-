@@ -29,31 +29,13 @@ def _get_connection_pool():
     db_password = os.getenv("DB_PASSWORD", "")
     db_name = os.getenv("DB_NAME", "scholarship_portal")
     try:
-        # Support both flat Streamlit secrets and the common [mysql]/[tidb]
-        # or [connections.mysql]/[connections.tidb] layouts.
-        for key in ("mysql", "tidb"):
-            section = st.secrets.get(key, {})
-            if section:
-                db_host = section.get("host", db_host)
-                db_port = section.get("port", db_port)
-                db_user = section.get("user", section.get("username", db_user))
-                db_password = section.get("password", db_password)
-                db_name = section.get("database", section.get("dbname", db_name))
-        connections = st.secrets.get("connections", {})
-        for key in ("tidb", "mysql"):
-            section = connections.get(key, {}) if connections else {}
-            if section:
-                db_host = section.get("host", db_host)
-                db_port = section.get("port", db_port)
-                db_user = section.get("user", section.get("username", db_user))
-                db_password = section.get("password", db_password)
-                db_name = section.get("database", section.get("dbname", db_name))
-
         db_host = st.secrets.get("DB_HOST", db_host)
         db_port = st.secrets.get("DB_PORT", db_port)
         db_user = st.secrets.get("DB_USER", db_user)
         db_password = st.secrets.get("DB_PASSWORD", db_password)
         db_name = st.secrets.get("DB_NAME", db_name)
+        mysql_secrets = st.secrets.get("mysql", {})
+        db_password = mysql_secrets.get("password", db_password)
     except Exception:
         pass
 
@@ -79,35 +61,15 @@ def _get_connection_pool():
 
 
 def get_database():
-    """Get a healthy pooled connection, rebuilding the pool once if a stale connection is returned."""
-    last_error = None
-    for attempt in range(2):
-        connection = None
-        try:
-            connection = _get_connection_pool().get_connection()
-            # TiDB/managed MySQL connections can go idle between Streamlit reruns.
-            # Validate the checked-out connection before handing it to a query.
-            connection.ping(reconnect=True, attempts=2, delay=1)
-            return connection
-        except (mysql.connector.Error, RuntimeError) as error:
-            last_error = error
-            if connection is not None:
-                try:
-                    connection.close()
-                except Exception:
-                    pass
-            if attempt == 0:
-                try:
-                    _get_connection_pool.clear()
-                except Exception:
-                    pass
-
-    # Do not silently treat a connection outage as an empty student record.
+    """Get a connection from the shared pool; close() returns it to the pool."""
     try:
-        st.warning("The database is temporarily unavailable. Your saved information has not been deleted. Please retry in a moment.")
-    except Exception:
-        print(f"Database connection failed: {last_error}")
-    return None
+        return _get_connection_pool().get_connection()
+    except (mysql.connector.Error, RuntimeError) as error:
+        try:
+            st.error(f"Database connection failed: {error}")
+        except Exception:
+            print(f"Database connection failed: {error}")
+        return None
 
 
 def _get_existing_columns(cursor, table_name):
@@ -895,10 +857,8 @@ def _normalize_student_row(row):
 
 def get_student_by_email(email):
     connection = get_database()
-    if not (email or "").strip():
+    if connection is None or not (email or "").strip():
         return {}
-    if connection is None:
-        return None
     cursor = None
     try:
         cursor = connection.cursor(dictionary=True)
@@ -907,9 +867,8 @@ def get_student_by_email(email):
             (email.strip(),),
         )
         return _normalize_student_row(cursor.fetchone())
-    except Error as error:
-        print(f"Error fetching student by email: {error}")
-        return None
+    except Error:
+        return {}
     finally:
         if cursor is not None:
             cursor.close()
@@ -917,19 +876,17 @@ def get_student_by_email(email):
 
 
 def get_student_by_id(student_id):
-    if not student_id:
-        return {}
     connection = get_database()
-    if connection is None:
-        return None
+    if connection is None or not student_id:
+        return {}
     cursor = None
     try:
         cursor = connection.cursor(dictionary=True)
         cursor.execute("SELECT * FROM students WHERE student_id = %s LIMIT 1", (student_id,))
         return _normalize_student_row(cursor.fetchone())
     except Error as error:
-        print(f"Error fetching student by ID: {error}")
-        return None
+        print(f"Error fetching student profile {student_id}: {error}", flush=True)
+        return {}
     finally:
         if cursor is not None:
             cursor.close()
@@ -1770,12 +1727,21 @@ def upsert_scholarship_matches(student_id, evaluations):
     cursor = None
     try:
         cursor = connection.cursor()
-        for item in evaluations:
-            scholarship = item["scholarship"]
-            scholarship_id = scholarship.get("scholarship_id")
-            if not scholarship_id:
-                continue
-            cursor.execute(
+        rows = [
+            (
+                student_id,
+                item["scholarship"]["scholarship_id"],
+                item["category"],
+                json.dumps(item.get("reasons") or [], ensure_ascii=False),
+                json.dumps([d["document"] for d in item.get("available_documents") or []], ensure_ascii=False),
+                json.dumps([d["document"] for d in item.get("missing_documents") or []], ensure_ascii=False),
+                float(item.get("readiness_percent") or 0.0),
+            )
+            for item in evaluations
+            if item["scholarship"].get("scholarship_id")
+        ]
+        if rows:
+            cursor.executemany(
                 """
                 INSERT INTO scholarship_matches (
                     student_id, scholarship_id, match_category,
@@ -1789,15 +1755,7 @@ def upsert_scholarship_matches(student_id, evaluations):
                     missing_documents = VALUES(missing_documents),
                     readiness_percent = VALUES(readiness_percent)
                 """,
-                (
-                    student_id,
-                    scholarship_id,
-                    item["category"],
-                    json.dumps(item.get("reasons") or [], ensure_ascii=False),
-                    json.dumps([d["document"] for d in item.get("available_documents") or []], ensure_ascii=False),
-                    json.dumps([d["document"] for d in item.get("missing_documents") or []], ensure_ascii=False),
-                    float(item.get("readiness_percent") or 0.0),
-                ),
+                rows,
             )
         connection.commit()
         return True

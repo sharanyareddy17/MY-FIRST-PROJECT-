@@ -3,6 +3,7 @@ import re
 import hmac
 import hashlib
 import time
+import threading
 from datetime import timedelta
 import extra_streamlit_components as stx
 from datetime import date, datetime
@@ -351,103 +352,68 @@ def _get_admin_credentials():
 
 
 def _load_student_session(account):
-    """Restore the student's permanent database identity and load saved records safely."""
+    """Load the authenticated student's profile, documents, and applications from MySQL."""
     st.session_state.user_role = "student"
     st.session_state.account_id = account.get("account_id")
     st.session_state.auth_email = account["email"]
     st.session_state.profile_edit_mode = False
     st.session_state.document_download_cache = {}
-    st.session_state.data_load_warning = None
 
-    # Keep the account's linked ID even if one database read temporarily fails.
     resolved_id = account.get("student_id")
     profile = get_student_by_id(resolved_id) if resolved_id else {}
 
-    if resolved_id and profile is None:
-        st.session_state.data_load_warning = (
-            "We could not load your profile from the database just now. Your saved data is safe; "
-            "please refresh or try again shortly."
-        )
-    elif not resolved_id and account.get("account_id"):
+    if not profile and account.get("account_id"):
         linked_id = link_unlinked_account_by_email(account["account_id"], account["email"])
         if linked_id:
             resolved_id = linked_id
             profile = get_student_by_id(resolved_id)
-            if profile is None:
-                st.session_state.data_load_warning = (
-                    "Your account was found, but your saved profile could not be loaded right now. "
-                    "Your data has not been deleted. Please refresh shortly."
-                )
 
-    st.session_state.student_id = int(resolved_id) if resolved_id else None
-
-    if profile:
+    if profile and profile.get("student_id"):
+        resolved_id = int(profile["student_id"])
+        st.session_state.student_id = resolved_id
         st.session_state.student_profile = profile
         st.session_state.profile_saved = True
+        documents = get_student_documents(resolved_id)
+        st.session_state.documents = documents or []
+        st.session_state.documents_loaded = documents is not None
+        st.session_state.applications = get_student_applications(resolved_id) or []
         st.session_state.finder_triggered = True
-    elif profile == {}:
-        # A successful query with no matching row means the account has no linked profile yet.
+    else:
+        st.session_state.student_id = None
         st.session_state.student_profile = {}
         st.session_state.profile_saved = False
-        st.session_state.finder_triggered = False
-    # If profile is None (database read failed), don't overwrite any existing cached profile.
-
-    if resolved_id:
-        loaded_documents = get_student_documents(resolved_id)
-        if loaded_documents is not None:
-            st.session_state.documents = loaded_documents
-        else:
-            st.session_state.data_load_warning = (
-                "Your account was restored, but documents could not be loaded from the database "
-                "right now. They have not been deleted; refresh to retry."
-            )
-        loaded_applications = get_student_applications(resolved_id)
-        if loaded_applications is not None:
-            st.session_state.applications = loaded_applications
-        else:
-            st.session_state.applications = st.session_state.get("applications", [])
-    else:
         st.session_state.documents = []
         st.session_state.applications = []
+        st.session_state.finder_triggered = False
 
     st.session_state["pending_menu"] = "Home"
 
 
 def _refresh_student_state_from_db():
-    """Refresh from the database without replacing saved data with an outage's empty result."""
+    """Keep session state synchronized with persisted MySQL records."""
     if st.session_state.get("user_role") != "student":
         return
     student_id = st.session_state.get("student_id")
     if not student_id and st.session_state.get("account_id") and st.session_state.get("auth_email"):
         linked_id = link_unlinked_account_by_email(
-            st.session_state["account_id"], st.session_state["auth_email"]
+            st.session_state["account_id"],
+            st.session_state["auth_email"],
         )
         if linked_id:
-            student_id = int(linked_id)
-            st.session_state.student_id = student_id
+            student_id = linked_id
+            st.session_state.student_id = int(linked_id)
 
-    if not student_id:
-        return
-
-    load_warning = None
-    if not st.session_state.get("profile_edit_mode"):
-        fresh_profile = get_student_by_id(student_id)
-        if fresh_profile:
-            st.session_state.student_profile = fresh_profile
-            st.session_state.profile_saved = True
-        elif fresh_profile is None:
-            load_warning = "Database temporarily unavailable. Your saved profile is being kept; please retry."
-
-    fresh_documents = get_student_documents(student_id)
-    if fresh_documents is not None:
-        st.session_state.documents = fresh_documents
-    else:
-        load_warning = "Database temporarily unavailable. Your saved documents are being kept; please retry."
-
-    fresh_applications = get_student_applications(student_id)
-    if fresh_applications is not None:
-        st.session_state.applications = fresh_applications
-    st.session_state.data_load_warning = load_warning
+    if student_id:
+        if not st.session_state.get("profile_edit_mode"):
+            fresh_profile = get_student_by_id(student_id)
+            if fresh_profile:
+                st.session_state.student_profile = fresh_profile
+                st.session_state.profile_saved = True
+        documents = get_student_documents(student_id)
+        st.session_state.documents_loaded = documents is not None
+        if documents is not None:
+            st.session_state.documents = documents
+        st.session_state.applications = get_student_applications(student_id) or []
 
 
 def _get_document_download_bytes(doc):
@@ -474,7 +440,6 @@ def _logout():
         "user_role", "account_id", "auth_email", "student_id", "student_profile",
         "profile_saved", "documents", "applications", "main_menu", "pending_menu",
         "finder_triggered", "profile_edit_mode", "matching_scholarships", "document_download_cache",
-        "data_load_warning",
     ):
         st.session_state.pop(key, None)
     st.rerun()
@@ -728,13 +693,24 @@ def _persist_student_login(cookie_manager, account_id):
 # 5. SESSION STATE & INITIALIZATION
 # --------------------------------------------------
 
-if "db_initialized" not in st.session_state:
-    schema_ok, schema_message = _ensure_schema_extensions_cached()
-    deadline_ok, deadline_message = _backfill_known_deadlines_cached()
-    _load_scholarships_cached.clear()
-    st.session_state.db_initialized = True
-    st.session_state.schema_message = schema_message
-    st.session_state.deadline_message = deadline_message
+@st.cache_resource(show_spinner=False)
+def _start_database_maintenance():
+    """Run schema checks once per server process, without making the page wait."""
+    def run():
+        for task in (ensure_schema_extensions, backfill_known_scholarship_deadlines):
+            try:
+                ok, message = task()
+                if not ok:
+                    print(message, flush=True)
+            except Exception as error:
+                print(f"Database maintenance failed: {error}", flush=True)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
+
+
+_start_database_maintenance()
 
 if "finder_triggered" not in st.session_state:
     st.session_state.finder_triggered = False
@@ -891,13 +867,6 @@ if not st.session_state.get("user_role"):
     st.stop()
 
 
-# Show retrieval problems as temporary connection issues, never as deleted student data.
-if st.session_state.get("data_load_warning"):
-    st.warning(st.session_state["data_load_warning"])
-    if st.button("Retry loading my saved information", key="retry_saved_student_data"):
-        _refresh_student_state_from_db()
-        st.rerun()
-
 # --------------------------------------------------
 # 7. SIDEBAR NAVIGATION
 # --------------------------------------------------
@@ -926,6 +895,16 @@ def go_to_page(page):
     """Queue navigation via pending_menu so main_menu is updated before st.radio instantiates."""
     if page in menu_options:
         st.session_state["pending_menu"] = page
+
+
+# If the profile did not load at login, try again instead of requiring a new login.
+if st.session_state.get("user_role") == "student" and (
+    not st.session_state.get("student_profile")
+    or st.session_state.get("documents_loaded") is False
+):
+    _refresh_student_state_from_db()
+    if st.session_state.get("documents_loaded") is False:
+        st.warning("Your documents could not be loaded. They have not been deleted. Click any menu item to try again.")
 
 
 with st.sidebar:
@@ -2388,7 +2367,7 @@ elif menu == "Admin Dashboard":
             live_eval = evaluate_scholarships_for_student(
                 student_row,
                 _load_scholarships_cached(),
-                uploaded_documents=get_student_documents(selected_student_id) or [],
+                uploaded_documents=get_student_documents(selected_student_id),
                 scholarship_docs_map=_load_scholarship_documents_map_cached(),
             )
             preview_rows = [
